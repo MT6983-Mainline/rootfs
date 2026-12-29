@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+# 白名单：0 (关闭) / 4096 (4G) / 6144 (6G) / 8192 (8G)
+SIZE="${1:-}"
+case "$SIZE" in
+  0|4096|6144|8192) ;;
+  *)
+    echo "Usage: $0 <0|4096|6144|8192>" >&2
+    exit 2
+    ;;
+esac
+
+CONF="/etc/systemd/zram-generator.conf"
+
+if [ "$SIZE" = "0" ]; then
+  cat <<'CONFEOF' > "$CONF"
+# zram0 disabled by matisse-zram-set
+CONFEOF
+  swapoff /dev/zram0 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl stop dev-zram0.swap 2>/dev/null || true
+  systemctl stop systemd-zram-setup@zram0.service 2>/dev/null || true
+  echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+  echo "OK disabled"
+  exit 0
+fi
+
+cat <<CONFEOF > "$CONF"
+[zram0]
+zram-size = ${SIZE}
+compression-algorithm = lz4
+swap-priority = 100
+CONFEOF
+
+swapoff /dev/zram0 2>/dev/null || true
+systemctl daemon-reload
+systemctl restart systemd-zram-setup@zram0.service
+systemctl start dev-zram0.swap 2>/dev/null || swapon -p 100 /dev/zram0
+echo "OK ${SIZE}MB"

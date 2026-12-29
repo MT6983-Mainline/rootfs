@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Redmi K50 Pro (matisse / MT6983) 红外发射辅助工具（封装 ir-ctl）。
+set -euo pipefail
+
+DEV="${IR_DEV:-/dev/lirc0}"
+
+usage() {
+    cat <<USAGE
+用法: matisse-ir <命令> [参数]
+  status               查看 /dev/lirc0 状态与硬件特性
+  test                 发送标准测试 NEC 码 (nec:0x00ff)
+  nec <scancode>       发送指定 NEC 码，例如: nec 0x0408 或 nec 0x00ff
+  necx <scancode>      发送 NECx 码
+  raw <file>           从文本文件发送原始 pulse/space 波形
+  carrier <hz> <file>  指定载波频率 (Hz) 发送原始波形文件
+环境变量:
+  IR_DEV=/dev/lirc0    指定 LIRC 设备节点
+USAGE
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+    status)
+        if [ ! -e "$DEV" ]; then
+            echo "未找到红外设备: $DEV" >&2
+            exit 1
+        fi
+        ls -l "$DEV"
+        ir-ctl -d "$DEV" --features
+        ;;
+    test)
+        ir-ctl -d "$DEV" -S nec:0x00ff
+        echo "IR_TEST_SENT nec:0x00ff"
+        ;;
+    nec)
+        [ $# -ge 1 ] || { usage; exit 1; }
+        ir-ctl -d "$DEV" -S "nec:$1"
+        ;;
+    necx)
+        [ $# -ge 1 ] || { usage; exit 1; }
+        ir-ctl -d "$DEV" -S "necx:$1"
+        ;;
+    raw)
+        [ $# -ge 1 ] || { usage; exit 1; }
+        ir-ctl -d "$DEV" -s "$1"
+        ;;
+    carrier)
+        [ $# -ge 2 ] || { usage; exit 1; }
+        ir-ctl -d "$DEV" -c "$1" -s "$2"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 1
+        ;;
+esac

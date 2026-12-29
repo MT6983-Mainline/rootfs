@@ -1,0 +1,15 @@
+[Unit]
+Description=Matisse MT6983 org.steinerd dual-ALS and sensor daemon
+After=dbus.service systemd-udevd.service
+Wants=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.steinerd
+EnvironmentFile=-/etc/default/matisse-steinerd
+ExecStart=/usr/local/sbin/matisse-steinerd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

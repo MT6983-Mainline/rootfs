@@ -1,0 +1,1503 @@
+diff --git a/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c b/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
+index 0510655..12e8e29 100644
+--- a/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
++++ b/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
+@@ -797,7 +797,7 @@ mipc_handshake (gint            fd,
+             g_autoptr(GError)  sub_error = NULL;
+             guint32           sub_result = G_MAXUINT32;
+ 
+-            if (inds[i] >= 0x4200 && inds[i] < 0x4300 &&
++            if ((inds[i] == 0x4008 || (inds[i] >= 0x4200 && inds[i] < 0x4300)) &&
+                 g_strcmp0 (g_getenv ("QQC_MIPC_IMS_DIAGNOSTICS"), "1") != 0)
+                 continue;
+             requested++;
+diff --git a/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c b/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
+index 710d640..9a7e281 100644
+--- a/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
++++ b/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
+@@ -14,19 +14,36 @@
+ #include "mm-broadband-modem.h"
+ #include "mm-broadband-modem-mtk-soc.h"
+ #include "mm-iface-modem.h"
++#include "mm-iface-modem-3gpp.h"
++#include "mm-iface-modem-messaging.h"
++#include "mm-iface-modem-voice.h"
+ #include "mm-log-object.h"
+ #include "mm-modem-helpers.h"
+ #include "mm-port-serial-at.h"
++#include "mm-sms-part-3gpp.h"
+ 
+ static void iface_modem_init (MMIfaceModemInterface *iface);
++static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
++static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
++static MMIfaceModemMessagingInterface *iface_modem_messaging_parent;
+ static void load_signal_quality (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data);
+ static guint load_signal_quality_finish (MMIfaceModem *self, GAsyncResult *res, GError **error);
++static void load_supported_modes (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data);
++static GArray *load_supported_modes_finish (MMIfaceModem *self, GAsyncResult *res, GError **error);
++static void load_current_modes (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data);
++static gboolean load_current_modes_finish (MMIfaceModem *self, GAsyncResult *res, MMModemMode *allowed, MMModemMode *preferred, GError **error);
++static void set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferred, GAsyncReadyCallback callback, gpointer user_data);
++static gboolean set_current_modes_finish (MMIfaceModem *self, GAsyncResult *res, GError **error);
++static void load_access_technologies (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data);
++static gboolean load_access_technologies_finish (MMIfaceModem *self, GAsyncResult *res, MMModemAccessTechnology *access_technologies, guint *mask, GError **error);
+ 
+ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkSoc,
+                         mm_broadband_modem_mtk_soc,
+                         MM_TYPE_BROADBAND_MODEM,
+                         0,
+-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init))
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init))
+ 
+ typedef struct {
+     GPtrArray *sim_slots;
+@@ -611,6 +628,630 @@ load_current_capabilities_finish (MMIfaceModem  *self,
+     return (MMModemCapability) g_task_propagate_int (G_TASK (res), error);
+ }
+ 
++
++/*****************************************************************************/
++/* Voice: normalize MTK VoLTE +CLCC mode 20/21 -> 0 (standard voice)         */
++
++static gboolean
++modem_voice_load_call_list_finish (MMIfaceModemVoice  *self,
++                                   GAsyncResult       *res,
++                                   GList             **out_call_info_list,
++                                   GError            **error)
++{
++    GList  *call_info_list;
++    GError *inner_error = NULL;
++
++    call_info_list = g_task_propagate_pointer (G_TASK (res), &inner_error);
++    if (inner_error) {
++        g_assert (!call_info_list);
++        g_propagate_error (error, inner_error);
++        return FALSE;
++    }
++
++    *out_call_info_list = call_info_list;
++    return TRUE;
++}
++
++static void
++mtk_soc_clcc_ready (MMBaseModem  *self,
++                    GAsyncResult *res,
++                    GTask        *task)
++{
++    const gchar        *response;
++    g_autoptr(GRegex)   r = NULL;
++    g_autofree gchar   *normalized = NULL;
++    GError             *error = NULL;
++    GList              *call_info_list = NULL;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (!response) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++
++    /* MTK NR16 reports VoLTE voice calls with +CLCC mode 20 (or 21).
++     * Map them to standard 3GPP voice mode 0 before reusing upstream parser. */
++    r = g_regex_new ("(\\+CLCC:\\s*\\d+,\\s*\\d+,\\s*\\d+,\\s*)(?:20|21)(\\s*,)",
++                     G_REGEX_RAW | G_REGEX_MULTILINE, 0, NULL);
++    normalized = r ? g_regex_replace (r, response, -1, 0, "\\g<1>0\\2", 0, NULL) : NULL;
++
++    if (!mm_3gpp_parse_clcc_response (normalized ? normalized : response,
++                                      self,
++                                      &call_info_list,
++                                      &error)) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++
++    g_task_return_pointer (task, call_info_list, (GDestroyNotify) mm_3gpp_call_info_list_free);
++    g_object_unref (task);
++}
++
++static void
++modem_voice_load_call_list (MMIfaceModemVoice   *self,
++                            GAsyncReadyCallback  callback,
++                            gpointer             user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CLCC",
++                              5,
++                              FALSE,
++                              (GAsyncReadyCallback) mtk_soc_clcc_ready,
++                              task);
++}
++
++static void
++iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
++{
++    iface->load_call_list = modem_voice_load_call_list;
++    iface->load_call_list_finish = modem_voice_load_call_list_finish;
++}
++
++/*****************************************************************************/
++/* Messaging: MTK direct +CMT PDU delivery (AT+CSMS=0 auto-ACK) + CPMS compat */
++
++static void
++cmt_received (MMPortSerialAt         *port,
++              GMatchInfo             *match_info,
++              MMBroadbandModemMtkSoc *self)
++{
++    g_autoptr(GError)  error = NULL;
++    g_autofree gchar  *pdu = NULL;
++    MMSmsPart         *part;
++
++    (void) port;
++    pdu = g_match_info_fetch (match_info, 2);
++    if (pdu && pdu[0] != '\0') {
++        part = mm_sms_part_3gpp_new_from_pdu (SMS_PART_INVALID_INDEX, pdu, self, &error);
++        if (part) {
++            mm_obj_msg (self, "received +CMT SMS part via direct PDU delivery (len=%zu)", strlen (pdu));
++            mm_iface_modem_messaging_take_part (MM_IFACE_MODEM_MESSAGING (self),
++                                                part,
++                                                MM_SMS_STATE_RECEIVED,
++                                                MM_SMS_STORAGE_UNKNOWN);
++        } else {
++            mm_obj_warn (self, "failed to parse +CMT PDU: %s", error ? error->message : "unknown");
++        }
++    } else {
++        mm_obj_warn (self, "received +CMT without PDU payload");
++    }
++
++}
++
++static void
++set_cmt_unsolicited_handler (MMBroadbandModemMtkSoc *self,
++                             gboolean                enable)
++{
++    MMPortSerialAt    *ports[2];
++    g_autoptr(GRegex)  cmt_regex = NULL;
++    guint              i;
++
++    cmt_regex = g_regex_new ("\\r\\n\\+CMT:\\s*(?:[^\\r\\n]*,\\s*)?(\\d+)\\r\\n([0-9A-Fa-f]+)\\r\\n",
++                             G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
++    ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
++    ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
++
++    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
++        if (!ports[i])
++            continue;
++        mm_port_serial_at_add_unsolicited_msg_handler (
++            ports[i],
++            cmt_regex,
++            enable ? (MMPortSerialAtUnsolicitedMsgFn) cmt_received : NULL,
++            enable ? self : NULL,
++            NULL);
++    }
++    if (enable)
++        mm_obj_msg (self, "registered +CMT direct SMS PDU handler");
++}
++
++static gboolean
++modem_messaging_setup_unsolicited_events_finish (MMIfaceModemMessaging  *self,
++                                                 GAsyncResult           *res,
++                                                 GError                **error)
++{
++    if (iface_modem_messaging_parent && iface_modem_messaging_parent->setup_unsolicited_events_finish)
++        return iface_modem_messaging_parent->setup_unsolicited_events_finish (self, res, error);
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++modem_messaging_setup_unsolicited_events (MMIfaceModemMessaging *self,
++                                          GAsyncReadyCallback    callback,
++                                          gpointer               user_data)
++{
++    set_cmt_unsolicited_handler (MM_BROADBAND_MODEM_MTK_SOC (self), TRUE);
++    if (iface_modem_messaging_parent && iface_modem_messaging_parent->setup_unsolicited_events) {
++        iface_modem_messaging_parent->setup_unsolicited_events (self, callback, user_data);
++        return;
++    }
++    {
++        GTask *task = g_task_new (self, NULL, callback, user_data);
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++    }
++}
++
++static gboolean
++modem_messaging_cleanup_unsolicited_events_finish (MMIfaceModemMessaging  *self,
++                                                   GAsyncResult           *res,
++                                                   GError                **error)
++{
++    if (iface_modem_messaging_parent && iface_modem_messaging_parent->cleanup_unsolicited_events_finish)
++        return iface_modem_messaging_parent->cleanup_unsolicited_events_finish (self, res, error);
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++modem_messaging_cleanup_unsolicited_events (MMIfaceModemMessaging *self,
++                                            GAsyncReadyCallback    callback,
++                                            gpointer               user_data)
++{
++    set_cmt_unsolicited_handler (MM_BROADBAND_MODEM_MTK_SOC (self), FALSE);
++    if (iface_modem_messaging_parent && iface_modem_messaging_parent->cleanup_unsolicited_events) {
++        iface_modem_messaging_parent->cleanup_unsolicited_events (self, callback, user_data);
++        return;
++    }
++    {
++        GTask *task = g_task_new (self, NULL, callback, user_data);
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++    }
++}
++
++typedef struct {
++    gboolean had_error;
++} MtkSmsSeqState;
++
++typedef struct {
++    MMBroadbandModemMtkSoc *self;
++    guint                   attempts_left;
++    MtkSmsSeqState          seq_state;
++} MtkSocSmsRetryContext;
++
++#define MTK_SOC_SMS_RETRY_ATTEMPTS 24
++#define MTK_SOC_SMS_RETRY_DELAY_S  5
++
++static MMBaseModemAtResponseProcessorResult
++sms_prep_continue_processor (MMBaseModem   *self,
++                             gpointer       user_data,
++                             const gchar   *command,
++                             const gchar   *response,
++                             gboolean       last_command,
++                             const GError  *error,
++                             GVariant     **result,
++                             GError       **result_error)
++{
++    MtkSmsSeqState *st = user_data;
++
++    (void) response; (void) last_command;
++    *result = NULL;
++    *result_error = NULL;
++    if (error) {
++        if (st)
++            st->had_error = TRUE;
++        mm_obj_warn (self, "SMS init command '%s' returned error: %s (continuing)", command, error->message);
++    } else {
++        mm_obj_msg (self, "SMS init command '%s' succeeded", command);
++    }
++    return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_CONTINUE;
++}
++
++static MMBaseModemAtResponseProcessorResult
++mtk_cnmi_response_processor (MMBaseModem   *self,
++                             gpointer       user_data,
++                             const gchar   *command,
++                             const gchar   *response,
++                             gboolean       last_command,
++                             const GError  *error,
++                             GVariant     **result,
++                             GError       **result_error)
++{
++    (void) user_data; (void) response;
++    *result = NULL;
++    *result_error = NULL;
++    if (error) {
++        mm_obj_warn (self, "SMS URC config '%s' failed: %s", command, error->message);
++        if (last_command) {
++            *result_error = g_error_copy (error);
++            return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_FAILURE;
++        }
++        return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_CONTINUE;
++    }
++    mm_obj_msg (self, "SMS URC config '%s' succeeded", command);
++    return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_SUCCESS;
++}
++
++static const MMBaseModemAtCommand mtk_cnmi_enable_sequence[] = {
++    { "+CMGF=0",                   3, FALSE, sms_prep_continue_processor },
++    { "+CPMS=\"SM\",\"SM\",\"SM\"", 3, FALSE, sms_prep_continue_processor },
++    { "+CSMS=0",                   3, FALSE, sms_prep_continue_processor },
++    { "+CNMI=1,2,0,0,0",           3, FALSE, mtk_cnmi_response_processor },
++    { "+CNMI=2,2,0,0,0",           3, FALSE, mtk_cnmi_response_processor },
++    { NULL }
++};
++
++static void sms_init_retry_schedule (MtkSocSmsRetryContext *retry);
++
++static void
++sms_init_retry_finished (MtkSocSmsRetryContext *retry)
++{
++    g_object_unref (retry->self);
++    g_free (retry);
++}
++
++static void
++sms_init_retry_ready (MMBaseModem           *self,
++                      GAsyncResult          *res,
++                      MtkSocSmsRetryContext *retry)
++{
++    g_autoptr(GError) error = NULL;
++
++    mm_base_modem_at_sequence_full_finish (self, res, NULL, &error);
++    if (!error && !retry->seq_state.had_error) {
++        mm_obj_msg (self, "delayed SMS init sequence completed cleanly");
++        sms_init_retry_finished (retry);
++        return;
++    }
++
++    retry->attempts_left--;
++    if (retry->attempts_left == 0) {
++        mm_obj_warn (self, "SMS init sequence still incomplete after %u delayed retries%s%s",
++                     (guint) MTK_SOC_SMS_RETRY_ATTEMPTS,
++                     error ? ": " : "",
++                     error ? error->message : "");
++        sms_init_retry_finished (retry);
++        return;
++    }
++
++    mm_obj_warn (self, "SMS init sequence incomplete, retrying in %us (%u left)",
++                 (guint) MTK_SOC_SMS_RETRY_DELAY_S, retry->attempts_left);
++    sms_init_retry_schedule (retry);
++}
++
++static gboolean
++sms_init_retry_cb (MtkSocSmsRetryContext *retry)
++{
++    MMPortSerialAt *port;
++
++    port = mm_base_modem_peek_port_primary (MM_BASE_MODEM (retry->self));
++    if (!port) {
++        sms_init_retry_finished (retry);
++        return G_SOURCE_REMOVE;
++    }
++
++    retry->seq_state.had_error = FALSE;
++    mm_base_modem_at_sequence_full (MM_BASE_MODEM (retry->self),
++                                    MM_IFACE_PORT_AT (port),
++                                    mtk_cnmi_enable_sequence,
++                                    &retry->seq_state,
++                                    NULL,
++                                    NULL,
++                                    (GAsyncReadyCallback) sms_init_retry_ready,
++                                    retry);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++sms_init_retry_schedule (MtkSocSmsRetryContext *retry)
++{
++    g_timeout_add_seconds (MTK_SOC_SMS_RETRY_DELAY_S, (GSourceFunc) sms_init_retry_cb, retry);
++}
++
++static void
++schedule_sms_init_retry (MMBroadbandModemMtkSoc *self)
++{
++    MtkSocSmsRetryContext *retry;
++
++    retry = g_new0 (MtkSocSmsRetryContext, 1);
++    retry->self = g_object_ref (self);
++    retry->attempts_left = MTK_SOC_SMS_RETRY_ATTEMPTS;
++    sms_init_retry_schedule (retry);
++}
++
++static gboolean
++modem_messaging_enable_unsolicited_events_finish (MMIfaceModemMessaging  *self,
++                                                  GAsyncResult           *res,
++                                                  GError                **error)
++{
++    (void) self;
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++enable_sms_urc_ready (MMBaseModem  *self,
++                      GAsyncResult *res,
++                      GTask        *task)
++{
++    g_autoptr(GError)  error = NULL;
++    MtkSmsSeqState    *st;
++
++    st = g_object_get_data (G_OBJECT (task), "mtk-sms-seq-state");
++    mm_base_modem_at_sequence_full_finish (self, res, NULL, &error);
++    if (error || (st && st->had_error)) {
++        mm_obj_warn (self, "SMS init sequence incomplete during enable (SIM may not be ready yet)%s%s; scheduling retries",
++                     error ? ": " : "",
++                     error ? error->message : "");
++        schedule_sms_init_retry (MM_BROADBAND_MODEM_MTK_SOC (self));
++    } else {
++        mm_obj_msg (self, "SMS init sequence (+CMGF/+CPMS/+CSMS/+CNMI) completed cleanly");
++    }
++    /* 不因冷开机 SIM SMS 未就绪而阻塞或禁用 Messaging 接口 */
++    g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++modem_messaging_enable_unsolicited_events (MMIfaceModemMessaging *self,
++                                           GAsyncReadyCallback    callback,
++                                           gpointer               user_data)
++{
++    MMPortSerialAt *port;
++    GTask          *task;
++    MtkSmsSeqState *st;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    port = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
++    if (!port) {
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++
++    st = g_new0 (MtkSmsSeqState, 1);
++    g_object_set_data_full (G_OBJECT (task), "mtk-sms-seq-state", st, g_free);
++    mm_base_modem_at_sequence_full (MM_BASE_MODEM (self),
++                                    MM_IFACE_PORT_AT (port),
++                                    mtk_cnmi_enable_sequence,
++                                    st,
++                                    NULL,
++                                    NULL,
++                                    (GAsyncReadyCallback) enable_sms_urc_ready,
++                                    task);
++}
++
++static gboolean
++modem_messaging_disable_unsolicited_events_finish (MMIfaceModemMessaging  *self,
++                                                   GAsyncResult           *res,
++                                                   GError                **error)
++{
++    (void) self;
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++disable_sms_urc_ready (MMBaseModem  *self,
++                       GAsyncResult *res,
++                       GTask        *task)
++{
++    g_autoptr(GError) error = NULL;
++
++    mm_base_modem_at_command_finish (self, res, &error);
++    if (error)
++        mm_obj_dbg (self, "AT+CNMI=0,0,0,0,0 returned error: %s", error->message);
++    g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++modem_messaging_disable_unsolicited_events (MMIfaceModemMessaging *self,
++                                            GAsyncReadyCallback    callback,
++                                            gpointer               user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CNMI=0,0,0,0,0",
++                              3,
++                              FALSE,
++                              (GAsyncReadyCallback) disable_sms_urc_ready,
++                              task);
++}
++
++static gboolean
++modem_messaging_init_current_storages_finish (MMIfaceModemMessaging  *self,
++                                              GAsyncResult           *res,
++                                              MMSmsStorage           *current_storage,
++                                              GError                **error)
++{
++    gssize ret;
++
++    (void) self;
++    ret = g_task_propagate_int (G_TASK (res), error);
++    if (ret < 0)
++        return FALSE;
++    *current_storage = (MMSmsStorage) ret;
++    return TRUE;
++}
++
++static void
++mtk_cpms_query_ready (MMBaseModem  *self,
++                      GAsyncResult *res,
++                      GTask        *task)
++{
++    g_autoptr(GError)  error = NULL;
++    g_autofree gchar  *compact = NULL;
++    const gchar       *response;
++    MMSmsStorage       mem1 = MM_SMS_STORAGE_SM;
++    MMSmsStorage       mem2 = MM_SMS_STORAGE_SM;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (!response) {
++        mm_obj_warn (self, "AT+CPMS? failed (%s), defaulting to SM storage", error->message);
++        g_task_return_int (task, MM_SMS_STORAGE_SM);
++        g_object_unref (task);
++        return;
++    }
++
++    /* MTK replies '+CPMS: "SM", 0, 0, "SM", 0, 0, "SM", 0, 0' with spaces after commas */
++    {
++        g_autoptr(GRegex) sp = g_regex_new (",\\s+", G_REGEX_RAW, 0, NULL);
++        compact = sp ? g_regex_replace (sp, response, -1, 0, ",", 0, NULL) : NULL;
++    }
++
++    if (mm_3gpp_parse_cpms_query_response (compact ? compact : response, &mem1, &mem2, &error)) {
++        mm_obj_msg (self, "parsed MTK +CPMS?: mem1=%s mem2=%s",
++                    mm_sms_storage_get_string (mem1),
++                    mm_sms_storage_get_string (mem2));
++        g_task_return_int (task, mem2);
++    } else {
++        mm_obj_warn (self, "failed to parse MTK +CPMS? '%s' (%s), defaulting to SM",
++                     response, error ? error->message : "unknown");
++        g_task_return_int (task, MM_SMS_STORAGE_SM);
++    }
++    g_object_unref (task);
++}
++
++static void
++modem_messaging_init_current_storages (MMIfaceModemMessaging *self,
++                                       GAsyncReadyCallback    callback,
++                                       gpointer               user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CPMS?",
++                              3,
++                              TRUE,
++                              (GAsyncReadyCallback) mtk_cpms_query_ready,
++                              task);
++}
++
++static gboolean
++modem_messaging_set_default_storage_finish (MMIfaceModemMessaging  *self,
++                                            GAsyncResult           *res,
++                                            GError                **error)
++{
++    (void) self;
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++mtk_set_default_storage_ready (MMBaseModem  *self,
++                               GAsyncResult *res,
++                               GTask        *task)
++{
++    g_autoptr(GError) error = NULL;
++
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_warn (self, "AT+CPMS=\"SM\",\"SM\",\"SM\" returned error: %s", error->message);
++    else
++        mm_obj_msg (self, "default SMS storage set to SM (+CPMS=\"SM\",\"SM\",\"SM\")");
++    g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++modem_messaging_set_default_storage (MMIfaceModemMessaging *self,
++                                     MMSmsStorage           storage,
++                                     GAsyncReadyCallback    callback,
++                                     gpointer               user_data)
++{
++    GTask *task;
++
++    (void) storage;
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CPMS=\"SM\",\"SM\",\"SM\"",
++                              3,
++                              FALSE,
++                              (GAsyncReadyCallback) mtk_set_default_storage_ready,
++                              task);
++}
++
++static gboolean
++modem_messaging_setup_sms_format_finish (MMIfaceModemMessaging  *self,
++                                         GAsyncResult           *res,
++                                         GError                **error)
++{
++    (void) self;
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++mtk_cmgf_setup_ready (MMBaseModem  *self,
++                      GAsyncResult *res,
++                      GTask        *task)
++{
++    g_autoptr(GError) error = NULL;
++
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_warn (self, "AT+CMGF=0 during enable returned error (%s); keeping PDU mode forced",
++                     error->message);
++    else
++        mm_obj_msg (self, "SMS format set to PDU mode (AT+CMGF=0)");
++
++    /* 无论冷开机是否暂时报错，都强制保持 PDU 模式，避免降级为 TEXT 发 +CME ERROR: 3 */
++    g_object_set (self, MM_IFACE_MODEM_MESSAGING_SMS_PDU_MODE, TRUE, NULL);
++    g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++modem_messaging_setup_sms_format (MMIfaceModemMessaging *self,
++                                  GAsyncReadyCallback    callback,
++                                  gpointer               user_data)
++{
++    GTask *task;
++
++    g_object_set (self, MM_IFACE_MODEM_MESSAGING_SMS_PDU_MODE, TRUE, NULL);
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CMGF=0",
++                              3,
++                              FALSE,
++                              (GAsyncReadyCallback) mtk_cmgf_setup_ready,
++                              task);
++}
++
++static void
++iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface)
++{
++    iface_modem_messaging_parent = g_type_interface_peek_parent (iface);
++
++    iface->setup_sms_format = modem_messaging_setup_sms_format;
++    iface->setup_sms_format_finish = modem_messaging_setup_sms_format_finish;
++    iface->setup_unsolicited_events = modem_messaging_setup_unsolicited_events;
++    iface->setup_unsolicited_events_finish = modem_messaging_setup_unsolicited_events_finish;
++    iface->cleanup_unsolicited_events = modem_messaging_cleanup_unsolicited_events;
++    iface->cleanup_unsolicited_events_finish = modem_messaging_cleanup_unsolicited_events_finish;
++    iface->enable_unsolicited_events = modem_messaging_enable_unsolicited_events;
++    iface->enable_unsolicited_events_finish = modem_messaging_enable_unsolicited_events_finish;
++    iface->disable_unsolicited_events = modem_messaging_disable_unsolicited_events;
++    iface->disable_unsolicited_events_finish = modem_messaging_disable_unsolicited_events_finish;
++    iface->init_current_storages = modem_messaging_init_current_storages;
++    iface->init_current_storages_finish = modem_messaging_init_current_storages_finish;
++    iface->set_default_storage = modem_messaging_set_default_storage;
++    iface->set_default_storage_finish = modem_messaging_set_default_storage_finish;
++}
++
+ static void
+ iface_modem_init (MMIfaceModemInterface *iface)
+ {
+@@ -626,6 +1267,14 @@ iface_modem_init (MMIfaceModemInterface *iface)
+     iface->load_supported_capabilities_finish = load_supported_capabilities_finish;
+     iface->load_current_capabilities = load_current_capabilities;
+     iface->load_current_capabilities_finish = load_current_capabilities_finish;
++    iface->load_supported_modes = load_supported_modes;
++    iface->load_supported_modes_finish = load_supported_modes_finish;
++    iface->load_current_modes = load_current_modes;
++    iface->load_current_modes_finish = load_current_modes_finish;
++    iface->set_current_modes = set_current_modes;
++    iface->set_current_modes_finish = set_current_modes_finish;
++    iface->load_access_technologies = load_access_technologies;
++    iface->load_access_technologies_finish = load_access_technologies_finish;
+ }
+ 
+ /*****************************************************************************/
+@@ -639,13 +1288,63 @@ iface_modem_init (MMIfaceModemInterface *iface)
+ /* 6th and 7th fields divided by 4 as the LTE/NR RSRQ and RSRP in dB.  We use  */
+ /* the same fields and MM's MM_RSRP_TO_QUALITY macro for the percentage.       */
+ 
++static MMModemAccessTechnology
++ecsq_act_to_mm_access_tech (gint act)
++{
++    if (act & 0x8000)
++        return MM_MODEM_ACCESS_TECHNOLOGY_5GNR;
++    if (act & 0x1000)
++        return MM_MODEM_ACCESS_TECHNOLOGY_LTE;
++    if (act & 0x0FF8)
++        return MM_MODEM_ACCESS_TECHNOLOGY_HSPA;
++    if (act & 0x0004)
++        return MM_MODEM_ACCESS_TECHNOLOGY_UMTS;
++    if (act & 0x0002)
++        return MM_MODEM_ACCESS_TECHNOLOGY_EDGE;
++    if (act & 0x0001)
++        return MM_MODEM_ACCESS_TECHNOLOGY_GSM;
++    return MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN;
++}
++
++static MMModemAccessTechnology
++cops_act_to_mm_access_tech (gint act)
++{
++    switch (act) {
++    case 0:
++    case 1:
++        return MM_MODEM_ACCESS_TECHNOLOGY_GSM;
++    case 2:
++        return MM_MODEM_ACCESS_TECHNOLOGY_UMTS;
++    case 3:
++        return MM_MODEM_ACCESS_TECHNOLOGY_EDGE;
++    case 4:
++    case 5:
++    case 6:
++        return MM_MODEM_ACCESS_TECHNOLOGY_HSPA;
++    case 7:
++    case 8:
++    case 9:
++        return MM_MODEM_ACCESS_TECHNOLOGY_LTE;
++    case 10:
++    case 11:
++    case 12:
++    case 13:
++        return MM_MODEM_ACCESS_TECHNOLOGY_5GNR;
++    default:
++        return MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN;
++    }
++}
++
+ static gboolean
+ parse_ecsq_rsrp (const gchar *response,
+                  gint        *out_rsrp,
+-                 gint        *out_rsrq)
++                 gint        *out_rsrq,
++                 gint        *out_act)
+ {
+     g_auto(GStrv) lines = NULL;
+     guint i;
++    gboolean found_fallback = FALSE;
++    gint fb_rsrp = 0, fb_rsrq = 0, fb_act = 0;
+ 
+     lines = g_strsplit (response, "\n", -1);
+     for (i = 0; lines[i]; i++) {
+@@ -653,6 +1352,7 @@ parse_ecsq_rsrp (const gchar *response,
+         g_auto(GStrv) fields = NULL;
+         guint n;
+         gint rsrq_raw, rsrp_raw;
++        gint act = 0;
+ 
+         if (!g_str_has_prefix (line, "+ECSQ: "))
+             continue;
+@@ -660,18 +1360,40 @@ parse_ecsq_rsrp (const gchar *response,
+         fields = g_strsplit (line + strlen ("+ECSQ: "), ",", -1);
+         for (n = 0; fields[n]; n++)
+             ;
+-        /* The serving-RAT line carries all 13 fields; shorter lines are for
+-         * RATs the modem is not using and have sentinel values. */
+-        if (n < 13)
++        /* MT6983 (NR16) reports LTE serving RAT in 10 fields:
++         * +ECSQ: 27,50,-337,1,1,-26,-363,4096,87,40
++         * while 5G NR / older MT6895 reports 13+ fields.
++         * In both cases fields[5] is RSRQ*4, fields[6] is RSRP*4, fields[7] is AcT bitmask. */
++        if (n < 8)
+             continue;
+         if (!mm_get_int_from_str (g_strstrip (fields[5]), &rsrq_raw) ||
+             !mm_get_int_from_str (g_strstrip (fields[6]), &rsrp_raw))
+             continue;
+-        if (rsrp_raw == 32767 || rsrp_raw == -512 || rsrp_raw == 0)
++        mm_get_int_from_str (g_strstrip (fields[7]), &act);
++        /* Skip sentinel / invalid rows (1, 0, -512, 32767) */
++        if (rsrp_raw == 32767 || rsrp_raw == -512 || rsrp_raw == 0 || rsrp_raw == 1)
++            continue;
++        if (rsrp_raw >= 0 || rsrp_raw < -640)
+             continue;
+ 
+-        *out_rsrp = rsrp_raw / 4;
+-        *out_rsrq = rsrq_raw / 4;
++        /* Prefer LTE (4096) / NR (32768) or 13-field rows */
++        if (act == 4096 || act == 32768 || (act & 0x9000) || n >= 10) {
++            if (out_rsrp) *out_rsrp = rsrp_raw / 4;
++            if (out_rsrq) *out_rsrq = rsrq_raw / 4;
++            if (out_act)  *out_act  = act;
++            return TRUE;
++        }
++        if (!found_fallback && act != 0) {
++            found_fallback = TRUE;
++            fb_rsrp = rsrp_raw / 4;
++            fb_rsrq = rsrq_raw / 4;
++            fb_act  = act;
++        }
++    }
++    if (found_fallback) {
++        if (out_rsrp) *out_rsrp = fb_rsrp;
++        if (out_rsrq) *out_rsrq = fb_rsrq;
++        if (out_act)  *out_act  = fb_act;
+         return TRUE;
+     }
+     return FALSE;
+@@ -690,10 +1412,12 @@ ecsq_ready (MMBaseModem  *self,
+             GAsyncResult *res,
+             GTask        *task)
+ {
+-    g_autoptr(GError) error = NULL;
+-    const gchar      *response;
+-    gint              rsrp = 0;
+-    gint              rsrq = 0;
++    g_autoptr(GError)        error = NULL;
++    const gchar             *response;
++    gint                     rsrp = 0;
++    gint                     rsrq = 0;
++    gint                     act = 0;
++    MMModemAccessTechnology  tech;
+ 
+     response = mm_base_modem_at_command_finish (self, res, &error);
+     if (!response) {
+@@ -703,19 +1427,392 @@ ecsq_ready (MMBaseModem  *self,
+         return;
+     }
+ 
+-    if (!parse_ecsq_rsrp (response, &rsrp, &rsrq)) {
++    if (!parse_ecsq_rsrp (response, &rsrp, &rsrq, &act)) {
+         mm_obj_dbg (self, "+ECSQ has no usable serving-RAT line");
+         g_task_return_pointer (task, GUINT_TO_POINTER (0), NULL);
+         g_object_unref (task);
+         return;
+     }
+ 
+-    mm_obj_dbg (self, "+ECSQ RSRP %d dBm / RSRQ %d dB -> quality %u%%",
+-                rsrp, rsrq, (guint) MM_RSRP_TO_QUALITY (rsrp));
++    tech = ecsq_act_to_mm_access_tech (act);
++    if (tech != MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN)
++        mm_iface_modem_update_access_technologies (MM_IFACE_MODEM (self),
++                                                   tech,
++                                                   MM_IFACE_MODEM_3GPP_ALL_ACCESS_TECHNOLOGIES_MASK);
++
++    mm_obj_dbg (self, "+ECSQ RSRP %d dBm / RSRQ %d dB / act 0x%x -> quality %u%%",
++                rsrp, rsrq, act, (guint) MM_RSRP_TO_QUALITY (rsrp));
+     g_task_return_pointer (task, GUINT_TO_POINTER (MM_RSRP_TO_QUALITY (rsrp)), NULL);
+     g_object_unref (task);
+ }
+ 
++/*****************************************************************************/
++/* Access technologies via +ECSQ (with +COPS? fallback).                      */
++
++typedef struct {
++    MMModemAccessTechnology access_tech;
++    guint                   mask;
++} AccessTechResult;
++
++static gboolean
++load_access_technologies_finish (MMIfaceModem             *self,
++                                 GAsyncResult             *res,
++                                 MMModemAccessTechnology  *access_technologies,
++                                 guint                    *mask,
++                                 GError                  **error)
++{
++    g_autofree AccessTechResult *result = NULL;
++
++    (void) self;
++    result = g_task_propagate_pointer (G_TASK (res), error);
++    if (!result)
++        return FALSE;
++
++    if (access_technologies)
++        *access_technologies = result->access_tech;
++    if (mask)
++        *mask = result->mask;
++    return TRUE;
++}
++
++static void
++access_tech_cops_ready (MMBaseModem  *self,
++                        GAsyncResult *res,
++                        GTask        *task)
++{
++    g_autoptr(GError)    error = NULL;
++    g_autoptr(GRegex)    r = NULL;
++    g_autoptr(GMatchInfo) match_info = NULL;
++    const gchar         *response;
++    AccessTechResult    *result;
++    gint                 act = -1;
++
++    result = g_new0 (AccessTechResult, 1);
++    result->access_tech = MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN;
++    result->mask = MM_IFACE_MODEM_3GPP_ALL_ACCESS_TECHNOLOGIES_MASK;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (response) {
++        r = g_regex_new ("\\+COPS:\\s*[0-9]+,\\s*[0-9]+,\\s*\"[^\"]*\",\\s*([0-9]+)",
++                         0, 0, NULL);
++        if (r && g_regex_match_full (r, response, strlen (response), 0, 0, &match_info, NULL)) {
++            if (mm_get_int_from_match_info (match_info, 1, &act))
++                result->access_tech = cops_act_to_mm_access_tech (act);
++        }
++    }
++
++    mm_obj_dbg (self, "load_access_technologies (+COPS? fallback): act=%d -> 0x%x",
++                act, (guint) result->access_tech);
++    g_task_return_pointer (task, result, g_free);
++    g_object_unref (task);
++}
++
++static void
++access_tech_ecsq_ready (MMBaseModem  *self,
++                        GAsyncResult *res,
++                        GTask        *task)
++{
++    g_autoptr(GError)        error = NULL;
++    const gchar             *response;
++    gint                     rsrp = 0, rsrq = 0, act = 0;
++    MMModemAccessTechnology  tech = MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (response && parse_ecsq_rsrp (response, &rsrp, &rsrq, &act)) {
++        tech = ecsq_act_to_mm_access_tech (act);
++        if (tech != MM_MODEM_ACCESS_TECHNOLOGY_UNKNOWN) {
++            AccessTechResult *result = g_new0 (AccessTechResult, 1);
++            result->access_tech = tech;
++            result->mask = MM_IFACE_MODEM_3GPP_ALL_ACCESS_TECHNOLOGIES_MASK;
++            mm_obj_dbg (self, "load_access_technologies (+ECSQ): act=0x%x -> 0x%x",
++                        act, (guint) tech);
++            g_task_return_pointer (task, result, g_free);
++            g_object_unref (task);
++            return;
++        }
++    }
++
++    mm_base_modem_at_command (self, "+COPS?", 5, FALSE,
++                              (GAsyncReadyCallback) access_tech_cops_ready, task);
++}
++
++static void
++load_access_technologies (MMIfaceModem       *self,
++                          GAsyncReadyCallback callback,
++                          gpointer            user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+ECSQ", 5, FALSE,
++                              (GAsyncReadyCallback) access_tech_ecsq_ready, task);
++}
++
++/*****************************************************************************/
++/* Supported / current / set RAT modes via MediaTek AT+ERAT.                  */
++
++static const MMModemModeCombination mtk_soc_supported_modes[] = {
++    { MM_MODEM_MODE_2G,                                                             MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_3G,                                                             MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_4G,                                                             MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_5G,                                                             MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_3G,                                          MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_4G,                                          MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_3G | MM_MODEM_MODE_4G,                                          MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G,                       MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G,                       MM_MODEM_MODE_4G   },
++    { MM_MODEM_MODE_4G | MM_MODEM_MODE_5G,                                          MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_4G | MM_MODEM_MODE_5G,                                          MM_MODEM_MODE_4G   },
++    { MM_MODEM_MODE_4G | MM_MODEM_MODE_5G,                                          MM_MODEM_MODE_5G   },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G,    MM_MODEM_MODE_NONE },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G,    MM_MODEM_MODE_4G   },
++    { MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G,    MM_MODEM_MODE_5G   },
++};
++
++static GArray *
++load_supported_modes_finish (MMIfaceModem  *self,
++                             GAsyncResult  *res,
++                             GError       **error)
++{
++    (void) self;
++    return g_task_propagate_pointer (G_TASK (res), error);
++}
++
++static void
++load_supported_modes (MMIfaceModem       *self,
++                      GAsyncReadyCallback callback,
++                      gpointer            user_data)
++{
++    GTask  *task;
++    GArray *combinations;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    combinations = g_array_sized_new (FALSE, FALSE,
++                                      sizeof (MMModemModeCombination),
++                                      G_N_ELEMENTS (mtk_soc_supported_modes));
++    g_array_append_vals (combinations,
++                         mtk_soc_supported_modes,
++                         G_N_ELEMENTS (mtk_soc_supported_modes));
++    g_task_return_pointer (task, combinations, (GDestroyNotify) g_array_unref);
++    g_object_unref (task);
++}
++
++static gboolean
++load_current_modes_finish (MMIfaceModem  *self,
++                           GAsyncResult  *res,
++                           MMModemMode   *allowed,
++                           MMModemMode   *preferred,
++                           GError       **error)
++{
++    g_autofree MMModemModeCombination *combo = NULL;
++
++    (void) self;
++    combo = g_task_propagate_pointer (G_TASK (res), error);
++    if (!combo)
++        return FALSE;
++
++    if (allowed)
++        *allowed = combo->allowed;
++    if (preferred)
++        *preferred = combo->preferred;
++    return TRUE;
++}
++
++static void
++load_current_modes_ready (MMBaseModem  *self,
++                          GAsyncResult *res,
++                          GTask        *task)
++{
++    g_autoptr(GError)      error = NULL;
++    g_autoptr(GRegex)      r = NULL;
++    g_autoptr(GMatchInfo)  match_info = NULL;
++    const gchar           *response;
++    gint                   rat_mode = -1;
++    gint                   prefer_rat = -1;
++    MMModemModeCombination *combo;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (!response) {
++        g_task_return_error (task, g_steal_pointer (&error));
++        g_object_unref (task);
++        return;
++    }
++
++    r = g_regex_new ("\\+ERAT:\\s*[0-9]+,\\s*[0-9]+,\\s*([0-9]+),\\s*([0-9]+)",
++                     0, 0, NULL);
++    g_assert (r != NULL);
++
++    if (!g_regex_match_full (r, response, strlen (response), 0, 0, &match_info, NULL) ||
++        !mm_get_int_from_match_info (match_info, 1, &rat_mode) ||
++        !mm_get_int_from_match_info (match_info, 2, &prefer_rat)) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "Couldn't parse +ERAT response: '%s'", response);
++        g_object_unref (task);
++        return;
++    }
++
++    combo = g_malloc0 (sizeof (MMModemModeCombination));
++    switch (rat_mode) {
++    case 0:
++        combo->allowed = MM_MODEM_MODE_2G;
++        break;
++    case 1:
++        combo->allowed = MM_MODEM_MODE_3G;
++        break;
++    case 2:
++        combo->allowed = MM_MODEM_MODE_2G | MM_MODEM_MODE_3G;
++        break;
++    case 3:
++        combo->allowed = MM_MODEM_MODE_4G;
++        break;
++    case 4:
++        combo->allowed = MM_MODEM_MODE_2G | MM_MODEM_MODE_4G;
++        break;
++    case 5:
++        combo->allowed = MM_MODEM_MODE_3G | MM_MODEM_MODE_4G;
++        break;
++    case 6:
++    case 14:
++        combo->allowed = MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G;
++        break;
++    case 15:
++        combo->allowed = MM_MODEM_MODE_5G;
++        break;
++    case 18:
++        combo->allowed = MM_MODEM_MODE_4G | MM_MODEM_MODE_5G;
++        break;
++    default:
++        combo->allowed = MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G;
++        break;
++    }
++
++    switch (prefer_rat) {
++    case 1:
++        combo->preferred = MM_MODEM_MODE_2G;
++        break;
++    case 2:
++        combo->preferred = MM_MODEM_MODE_3G;
++        break;
++    case 4:
++        combo->preferred = MM_MODEM_MODE_4G;
++        break;
++    case 128:
++        combo->preferred = MM_MODEM_MODE_5G;
++        break;
++    default:
++        combo->preferred = MM_MODEM_MODE_NONE;
++        break;
++    }
++
++    g_task_return_pointer (task, combo, g_free);
++    g_object_unref (task);
++}
++
++static void
++load_current_modes (MMIfaceModem       *self,
++                    GAsyncReadyCallback callback,
++                    gpointer            user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+ERAT?", 5, FALSE,
++                              (GAsyncReadyCallback) load_current_modes_ready, task);
++}
++
++static gboolean
++set_current_modes_finish (MMIfaceModem  *self,
++                          GAsyncResult  *res,
++                          GError       **error)
++{
++    (void) self;
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++set_current_modes_ready (MMBaseModem  *self,
++                         GAsyncResult *res,
++                         GTask        *task)
++{
++    g_autoptr(GError) error = NULL;
++
++    mm_base_modem_at_command_finish (self, res, &error);
++    if (error)
++        g_task_return_error (task, g_steal_pointer (&error));
++    else
++        g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static void
++set_current_modes (MMIfaceModem       *self,
++                   MMModemMode         allowed,
++                   MMModemMode         preferred,
++                   GAsyncReadyCallback callback,
++                   gpointer            user_data)
++{
++    GTask             *task;
++    g_autofree gchar  *cmd = NULL;
++    gint               rat_mode = -1;
++    gint               prefer_rat = 0;
++
++    task = g_task_new (self, NULL, callback, user_data);
++
++    if (allowed == MM_MODEM_MODE_2G) {
++        rat_mode = 0;
++        prefer_rat = 0;
++    } else if (allowed == MM_MODEM_MODE_3G) {
++        rat_mode = 1;
++        prefer_rat = 0;
++    } else if (allowed == (MM_MODEM_MODE_2G | MM_MODEM_MODE_3G)) {
++        rat_mode = 2;
++        prefer_rat = 0;
++    } else if (allowed == MM_MODEM_MODE_4G) {
++        rat_mode = 3;
++        prefer_rat = 0;
++    } else if (allowed == (MM_MODEM_MODE_2G | MM_MODEM_MODE_4G)) {
++        rat_mode = 4;
++        prefer_rat = 0;
++    } else if (allowed == (MM_MODEM_MODE_3G | MM_MODEM_MODE_4G)) {
++        rat_mode = 5;
++        prefer_rat = 0;
++    } else if (allowed == (MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G)) {
++        rat_mode = 6;
++        prefer_rat = (preferred == MM_MODEM_MODE_4G) ? 4 : 0;
++    } else if (allowed == MM_MODEM_MODE_5G) {
++        rat_mode = 15;
++        prefer_rat = 0;
++    } else if (allowed == (MM_MODEM_MODE_4G | MM_MODEM_MODE_5G)) {
++        rat_mode = 18;
++        if (preferred == MM_MODEM_MODE_5G)
++            prefer_rat = 128;
++        else if (preferred == MM_MODEM_MODE_4G)
++            prefer_rat = 4;
++        else
++            prefer_rat = 0;
++    } else if (allowed == (MM_MODEM_MODE_2G | MM_MODEM_MODE_3G | MM_MODEM_MODE_4G | MM_MODEM_MODE_5G) ||
++               allowed == MM_MODEM_MODE_ANY) {
++        if (preferred == MM_MODEM_MODE_5G || preferred == MM_MODEM_MODE_NONE) {
++            rat_mode = 30;
++            prefer_rat = 128;
++        } else {
++            rat_mode = 22;
++            prefer_rat = (preferred == MM_MODEM_MODE_4G) ? 4 : 0;
++        }
++    } else {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
++                                 "Unsupported mode combination (allowed=0x%x, preferred=0x%x)",
++                                 allowed, preferred);
++        g_object_unref (task);
++        return;
++    }
++
++    cmd = g_strdup_printf ("+ERAT=%d,%d", rat_mode, prefer_rat);
++    mm_obj_info (self, "setting RAT modes via AT%s", cmd);
++    mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, 10, FALSE,
++                              (GAsyncReadyCallback) set_current_modes_ready, task);
++}
++
+ static void
+ load_signal_quality (MMIfaceModem       *self,
+                      GAsyncReadyCallback callback,
+@@ -776,23 +1873,170 @@ static const gchar *mtk_soc_ignored_urcs[] = {
+     "\\+EIMSPDIS:\\s*(.*)",
+     "\\+ESIPREGINFO:\\s*(.*)",
+     "\\+ENAPTR:\\s*(.*)",
++    "\\+ECONF:\\s*(.*)",
++    "\\+ESPEECH:\\s*(.*)",
++    "\\+EIMSESS:\\s*(.*)",
++    "\\+EIMSPS:\\s*(.*)",
++    "\\+CIEV:\\s*(.*)",
++    "\\+EINFO:\\s*(.*)",
++    "\\+EIND:\\s*(.*)",
++    "\\+EUSIM:\\s*(.*)",
++    "\\+ESIMAPP:\\s*(.*)",
++    "\\+EOPS:\\s*(.*)",
++    "\\+ECBM:\\s*(.*)",
++    "\\+ESMSS:\\s*(.*)",
++    "\\+EIMS:\\s*(.*)",
++    "\\+ESIMS:\\s*(.*)",
++    "\\+EVADSREP:\\s*(.*)",
++    "\\+CIREPH:\\s*(.*)",
++    "\\+EIMSCMODE:\\s*(.*)",
++    "\\+EIMSCAI:\\s*(.*)",
++    "\\+EIMSEVTPKG:\\s*(.*)",
++    "\\+EIMSHEADER:\\s*(.*)",
++    "\\+ECT:\\s*(.*)",
++    /* 5G NR / EPS two-digit AcT (e.g. 11) is not matched by upstream single-digit CREG regex */
++    "\\+(?:CREG|CGREG|CEREG):\\s*[0-9]+\\s*,\\s*\"?[^,\\s]*\"?\\s*,\\s*\"?[^,\\s]*\"?\\s*,\\s*[0-9]{2,}",
++    "\\+(?:CREG|CGREG|CEREG):\\s*[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*\"?[^,\\s]*\"?\\s*,\\s*\"?[^,\\s]*\"?\\s*,\\s*[0-9]{2,}",
+ };
+ 
+ static void
+-ignored_urc_received (MMBroadbandModemMtkSoc *self,
+-                      GMatchInfo              *match_info)
++ignored_urc_received (MMPortSerialAt         *port,
++                      GMatchInfo             *match_info,
++                      MMBroadbandModemMtkSoc *self)
+ {
+     g_autofree gchar *line = NULL;
+ 
++    (void) port;
+     line = g_match_info_fetch (match_info, 0);
+     mm_obj_dbg (self, "ignoring MediaTek unsolicited response: %s", line);
+ }
+ 
++static void
++eaic_approve_ready (MMBaseModem  *self,
++                    GAsyncResult *res,
++                    gpointer      user_data)
++{
++    g_autoptr(GError) error = NULL;
++
++    (void) user_data;
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_warn (self, "AT+EAIC approve failed: %s", error->message);
++    mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
++}
++
++static void
++eaic_urc_received (MMPortSerialAt         *port,
++                   GMatchInfo             *match_info,
++                   MMBroadbandModemMtkSoc *self)
++{
++    g_autofree gchar *params = NULL;
++    g_auto(GStrv)     fields = NULL;
++    guint             n_fields;
++
++    (void) port;
++    params = g_match_info_fetch (match_info, 1);
++    if (!params)
++        return;
++
++    fields = g_strsplit (params, ",", -1);
++    n_fields = fields ? g_strv_length (fields) : 0;
++    if (n_fields >= 2) {
++        gint64 call_id = g_ascii_strtoll (fields[0], NULL, 10);
++        gint64 seq_no  = g_ascii_strtoll (fields[n_fields >= 5 ? 4 : (n_fields - 1)], NULL, 10);
++        g_autofree gchar *cmd = g_strdup_printf ("+EAIC=0,%d,%d", (gint) call_id, (gint) seq_no);
++
++        mm_obj_msg (self, "incoming call indication (+EAIC: %s): approving call_id=%d seq=%d and reloading calls",
++                    params, (gint) call_id, (gint) seq_no);
++        mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, 3, FALSE,
++                                  (GAsyncReadyCallback) eaic_approve_ready, NULL);
++    } else {
++        mm_obj_msg (self, "incoming call indication (+EAIC: %s): reloading calls", params);
++        mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
++    }
++}
++
++static void
++ecpi_urc_received (MMPortSerialAt         *port,
++                   GMatchInfo             *match_info,
++                   MMBroadbandModemMtkSoc *self)
++{
++    g_autofree gchar *params = NULL;
++    g_auto(GStrv)     fields = NULL;
++
++    (void) port;
++    params = g_match_info_fetch (match_info, 1);
++    if (!params)
++        return;
++
++    fields = g_strsplit (params, ",", -1);
++    if (fields && g_strv_length (fields) >= 2) {
++        gint64 msg_type = g_ascii_strtoll (fields[1], NULL, 10);
++        if (msg_type == 0 || msg_type == 2 || msg_type == 6 ||
++            msg_type == 130 || msg_type == 131 || msg_type == 132 || msg_type == 133) {
++            mm_obj_msg (self, "+ECPI msg_type=%d -> reloading call list", (gint) msg_type);
++            mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
++        }
++    }
++}
++
++typedef struct {
++    GDBusConnection *conn;
++    guint            sub_id;
++} MtkImsDbusSub;
++
++static void
++mtk_ims_dbus_sub_free (MtkImsDbusSub *sub)
++{
++    if (!sub)
++        return;
++    if (sub->conn && sub->sub_id)
++        g_dbus_connection_signal_unsubscribe (sub->conn, sub->sub_id);
++    g_clear_object (&sub->conn);
++    g_free (sub);
++}
++
++static gboolean
++ims_call_reload_cb (gpointer user_data)
++{
++    MMBroadbandModemMtkSoc *self = user_data;
++
++    mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
++    g_object_unref (self);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++on_ims_call_event (GDBusConnection *connection,
++                   const gchar     *sender_name,
++                   const gchar     *object_path,
++                   const gchar     *interface_name,
++                   const gchar     *signal_name,
++                   GVariant        *parameters,
++                   gpointer         user_data)
++{
++    MMBroadbandModemMtkSoc *self = user_data;
++    guint32                 msg_id = 0;
++    guint32                 call_id = 0;
++
++    (void) connection; (void) sender_name; (void) object_path;
++    (void) interface_name; (void) signal_name;
++    if (parameters && g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(uu)")))
++        g_variant_get (parameters, "(uu)", &msg_id, &call_id);
++
++    mm_obj_msg (self, "IMS CallEvent msg=0x%04x call_id=%u -> reloading call list",
++                msg_id, call_id);
++    mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
++    g_timeout_add (350, ims_call_reload_cb, g_object_ref (self));
++    g_timeout_add (1000, ims_call_reload_cb, g_object_ref (self));
++}
++
+ static void
+ setup_ignored_unsolicited_handlers (MMBroadbandModemMtkSoc *self)
+ {
+-    MMPortSerialAt *port;
+-    guint           i;
++    MMPortSerialAt    *port;
++    g_autoptr(GRegex)  eaic_regex = NULL;
++    g_autoptr(GRegex)  ecpi_regex = NULL;
++    guint              i;
+ 
+     port = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+     if (!port) {
+@@ -811,7 +2055,49 @@ setup_ignored_unsolicited_handlers (MMBroadbandModemMtkSoc *self)
+                                                        NULL);
+     }
+ 
+-    mm_obj_dbg (self, "registered %u MediaTek unsolicited handlers in %s",
++    eaic_regex = g_regex_new ("\\+EAIC:\\s*(.*)", G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
++    mm_port_serial_at_add_unsolicited_msg_handler (port,
++                                                   eaic_regex,
++                                                   (MMPortSerialAtUnsolicitedMsgFn) eaic_urc_received,
++                                                   self,
++                                                   NULL);
++
++    ecpi_regex = g_regex_new ("\\+ECPI:\\s*(.*)", G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
++    mm_port_serial_at_add_unsolicited_msg_handler (port,
++                                                   ecpi_regex,
++                                                   (MMPortSerialAtUnsolicitedMsgFn) ecpi_urc_received,
++                                                   self,
++                                                   NULL);
++
++    if (!g_object_get_data (G_OBJECT (self), "mtk-ims-dbus-sub")) {
++        g_autoptr(GError)  bus_err = NULL;
++        GDBusConnection   *conn;
++
++        conn = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &bus_err);
++        if (conn) {
++            MtkImsDbusSub *sub = g_new0 (MtkImsDbusSub, 1);
++
++            sub->conn = conn;
++            sub->sub_id = g_dbus_connection_signal_subscribe (conn,
++                                                              NULL,
++                                                              "org.matisse.Ims1",
++                                                              "CallEvent",
++                                                              "/org/matisse/Ims",
++                                                              NULL,
++                                                              G_DBUS_SIGNAL_FLAGS_NONE,
++                                                              on_ims_call_event,
++                                                              self,
++                                                              NULL);
++            g_object_set_data_full (G_OBJECT (self), "mtk-ims-dbus-sub",
++                                    sub, (GDestroyNotify) mtk_ims_dbus_sub_free);
++            mm_obj_msg (self, "subscribed to org.matisse.Ims1.CallEvent");
++        } else {
++            mm_obj_warn (self, "failed to connect system D-Bus for IMS CallEvent: %s",
++                         bus_err ? bus_err->message : "unknown");
++        }
++    }
++
++    mm_obj_dbg (self, "registered %u MediaTek ignored + EAIC/ECPI handlers in %s",
+                 (guint) G_N_ELEMENTS (mtk_soc_ignored_urcs),
+                 mm_port_get_device (MM_PORT (port)));
+ }
+@@ -925,10 +2211,42 @@ select_preferred_sms_bearer (MMBroadbandModemMtkSoc *self)
+     cgsms_retry (cgsms);
+ }
+ 
++static void
++eaic_mode_ready (MMBaseModem  *self,
++                 GAsyncResult *res,
++                 gpointer      user_data)
++{
++    g_autoptr(GError) error = NULL;
++
++    (void) user_data;
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_warn (self, "AT+EAIC=0 failed: %s", error->message);
++    else
++        mm_obj_msg (self, "incoming call auto-approve enabled (AT+EAIC=0)");
++}
++
++static void
++ecpi_mode_ready (MMBaseModem  *self,
++                 GAsyncResult *res,
++                 gpointer      user_data)
++{
++    g_autoptr(GError) error = NULL;
++
++    (void) user_data;
++    if (!mm_base_modem_at_command_finish (self, res, &error))
++        mm_obj_warn (self, "AT+ECPI=4294967295 failed: %s", error->message);
++    else
++        mm_obj_msg (self, "call progress indications enabled (AT+ECPI=4294967295)");
++}
++
+ static void
+ set_cgsms_and_continue (MMBroadbandModemMtkSoc *self,
+                         MtkSocInitializationStartedContext *ctx)
+ {
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+EAIC=0", 3, FALSE,
++                              (GAsyncReadyCallback) eaic_mode_ready, NULL);
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+ECPI=4294967295", 3, FALSE,
++                              (GAsyncReadyCallback) ecpi_mode_ready, NULL);
+     select_preferred_sms_bearer (self);
+     continue_initialization_with_parent (MM_BROADBAND_MODEM (self), ctx);
+ }

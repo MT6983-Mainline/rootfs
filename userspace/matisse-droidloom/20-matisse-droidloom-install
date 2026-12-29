@@ -1,0 +1,1 @@
+matisse ALL=(root) NOPASSWD: /usr/local/sbin/matisse-droidloom-install-split

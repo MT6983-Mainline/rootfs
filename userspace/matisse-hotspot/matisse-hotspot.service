@@ -1,0 +1,14 @@
+[Unit]
+Description=Matisse MT6983 concurrent Wi-Fi hotspot (ap0)
+After=network.target NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/matisse-hotspot start
+ExecStop=/usr/local/sbin/matisse-hotspot stop
+TimeoutStartSec=15
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

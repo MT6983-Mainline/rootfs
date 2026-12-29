@@ -1,0 +1,2 @@
+# 将 MTK 并发 AP 接口 ap0 重命名为 wlan_ap0，确保 NetworkManager 按字母序枚举时 wlan0 永远排在第一位，避免 Denial Settings 误选非托管 AP 接口
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="ap0", NAME="wlan_ap0"

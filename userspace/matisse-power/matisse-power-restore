@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set +e
+for c in 1 2 3 4 5 6 7; do
+  [ -w "/sys/devices/system/cpu/cpu${c}/online" ] && \
+    echo 1 > "/sys/devices/system/cpu/cpu${c}/online" 2>/dev/null
+done
+CG="/sys/fs/cgroup/system.slice/droidloomd.service/supervisor/system/cgroup.freeze"
+[ -w "$CG" ] && echo 0 > "$CG" 2>/dev/null
+for pair in "0:1800000" "4:2850000" "7:3050000"; do
+  p="${pair%%:*}"
+  f="${pair##*:}"
+  [ -w "/sys/devices/system/cpu/cpufreq/policy${p}/scaling_max_freq" ] && \
+    echo "$f" > "/sys/devices/system/cpu/cpufreq/policy${p}/scaling_max_freq" 2>/dev/null
+  [ -w "/sys/devices/system/cpu/cpufreq/policy${p}/schedutil/rate_limit_us" ] && \
+    echo 1500 > "/sys/devices/system/cpu/cpufreq/policy${p}/schedutil/rate_limit_us" 2>/dev/null
+done
+[ -w "/sys/class/devfreq/13000000.gpu/polling_interval" ] && \
+  echo 50 > "/sys/class/devfreq/13000000.gpu/polling_interval" 2>/dev/null
+exit 0

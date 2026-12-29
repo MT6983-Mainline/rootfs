@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""用户级 APK / Split APK 自动识别安装封装脚本。"""
+
+import os
+import subprocess
+import sys
+import zipfile
+
+
+def notify(title: str, body: str, urgency: str = "normal") -> None:
+    try:
+        subprocess.run(
+            ["notify-send", "-u", urgency, title, body],
+            capture_output=True,
+            timeout=3,
+        )
+    except Exception:
+        pass
+
+
+def is_split_bundle(path: str) -> bool:
+    if not zipfile.is_zipfile(path):
+        return False
+    with zipfile.ZipFile(path, "r") as zf:
+        names = zf.namelist()
+        if "AndroidManifest.xml" in names:
+            return False
+        return any(n.lower().endswith(".apk") and not n.endswith("/") for n in names)
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("用法: matisse-droidloom-install <apk-or-bundle>", file=sys.stderr)
+        return 2
+
+    target = os.path.abspath(sys.argv[1])
+    name = os.path.basename(target)
+
+    if is_split_bundle(target):
+        notify("Droidloom", f"正在安装 Split APK 捆绑包：{name} ...")
+        res = subprocess.run(["sudo", "-n", "/usr/local/sbin/matisse-droidloom-install-split", target])
+        if res.returncode == 0:
+            notify("Droidloom", f"安装成功：{name}")
+        else:
+            notify("Droidloom", f"安装失败（错误码 {res.returncode}）：{name}", urgency="critical")
+        return res.returncode
+
+    os.execvp("droidloomctl", ["droidloomctl", "install", "--notify", target])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

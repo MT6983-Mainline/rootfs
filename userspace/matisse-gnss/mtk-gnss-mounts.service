@@ -1,0 +1,13 @@
+[Unit]
+Description=Mount MediaTek GNSS read-only Bionic sandbox
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=mtk-mnld.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mtk-gnss-setup.sh
+
+[Install]
+WantedBy=multi-user.target

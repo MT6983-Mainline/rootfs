@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# 使用 Alhkxsj/mesa PanVK (panthor 后端 + KRAID Rust 编译器 + Vulkan 1.4.352) 运行指定命令
+set -euo pipefail
+
+export VK_DRIVER_FILES=/opt/mesa-alhkxsj/share/vulkan/icd.d/panfrost_alhkxsj_icd.aarch64.json
+export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+export PAN_KMOD_RESTRICT_TO_BACKENDS=panthor
+export PAN_USE_KRAID="${PAN_USE_KRAID:-all}"
+export PANVK_MERGE_RP="${PANVK_MERGE_RP:-1}"
+export PANVK_DEFER_CLEAR="${PANVK_DEFER_CLEAR:-1}"
+export PANVK_DEFER_CLEAR_MEMBAR="${PANVK_DEFER_CLEAR_MEMBAR:-1}"
+export PANVK_SKIP_CLEAN_ROL1="${PANVK_SKIP_CLEAN_ROL1:-1}"
+export PANVK_BLIT_DOWNSCALE_2X="${PANVK_BLIT_DOWNSCALE_2X:-1}"
+export PANVK_CSF_INLINE_COPY="${PANVK_CSF_INLINE_COPY:-1}"
+export PANVK_FAST_INDIRECT_PATCH="${PANVK_FAST_INDIRECT_PATCH:-1}"
+
+if [ $# -eq 0 ]; then
+    echo "用法: matisse-vk-run <命令> [参数...]" >&2
+    exit 1
+fi
+exec "$@"

@@ -1,0 +1,351 @@
+From 51f56f6b66b8dded2b47f1983b0740a3f138d43c Mon Sep 17 00:00:00 2001
+From: voidcode100 <spunckcore@gmail.com>
+Date: Fri, 25 Dec 2026 12:57:17 +0800
+Subject: [PATCH 2/2] matisse: add 5G/4G network mode picker and ZRAM 4G+
+ extension settings
+
+---
+ apps/settings/src/mobile.rs            |   8 ++
+ apps/settings/src/settings.rs          |   6 +-
+ apps/settings/src/settings/cellular.rs |  67 ++++++++++++++
+ apps/settings/src/settings/system.rs   | 116 ++++++++++++++++++++++++-
+ apps/settings/src/words.rs             |  12 +++
+ 5 files changed, 206 insertions(+), 3 deletions(-)
+
+diff --git a/apps/settings/src/mobile.rs b/apps/settings/src/mobile.rs
+index a21961e..01839dd 100644
+--- a/apps/settings/src/mobile.rs
++++ b/apps/settings/src/mobile.rs
+@@ -82,6 +82,8 @@ pub struct State {
+     pub pin_retries: u32,
+     /// 1 or 2: the SIM for SMS and data.
+     pub sim_slot: u8,
++    /// Preferred radio mode: 5g-auto, 5g-only, 4g-only or 4g-auto.
++    pub network_mode: String,
+     /// The SIM's own number as it holds it; empty when it holds none.
+     pub number: String,
+     /// Registered with packet service: data can start.
+@@ -171,6 +173,11 @@ impl Link {
+         self.call(MODEM, "SetSimSlot", &(slot,)).await
+     }
+ 
++    /// Sets the preferred mobile network mode (5g-auto, 5g-only, 4g-only, 4g-auto).
++    pub async fn set_network_mode(&self, mode: String) -> Result<(), Refusal> {
++        self.call(MODEM, "SetNetworkMode", &(mode,)).await
++    }
++
+     /// A new data session at once, also after the network refused one.
+     pub async fn reconnect(&self) -> Result<(), Refusal> {
+         self.call(DATA, "Reconnect", &()).await
+@@ -220,6 +227,7 @@ impl Link {
+             roaming: get(&modem, "Roaming").unwrap_or(false),
+             pin_retries: get(&modem, "PinRetries").unwrap_or(0),
+             sim_slot: get(&modem, "SimSlot").unwrap_or(1),
++            network_mode: get(&modem, "NetworkMode").unwrap_or_else(|| "5g-auto".to_owned()),
+             number: get(&modem, "Number").unwrap_or_default(),
+             attached: get(&modem, "Attached").unwrap_or(false),
+             last_reject: get(&modem, "LastReject").unwrap_or_default(),
+diff --git a/apps/settings/src/settings.rs b/apps/settings/src/settings.rs
+index a8ffd12..02ddca6 100644
+--- a/apps/settings/src/settings.rs
++++ b/apps/settings/src/settings.rs
+@@ -646,6 +646,10 @@ struct Storage {
+     used: Option<(u64, u64)>,
+     /// Bytes in the home folder, once counted.
+     home: Option<u64>,
++    /// ZRAM disksize in bytes, and compressed bytes stored.
++    zram_size: u64,
++    zram_compr: u64,
++    zram_busy: bool,
+     /// Counting them.
+     counting: Option<Task<()>>,
+ }
+@@ -1821,7 +1825,7 @@ impl Settings {
+                 Content::Shortcuts => self.shortcuts_page(layer, cx),
+                 Content::About => self.about_page(layer, cx),
+                 Content::AboutDenial => self.about_denial_page(width, layer, cx),
+-                Content::Storage => self.storage_page(),
++                Content::Storage => self.storage_page(layer, cx),
+                 Content::Apps(sections) => self.apps_page(sections, layer, cx),
+                 Content::Android(sections) => self.android_page(sections, layer, cx),
+                 Content::Monitor(sections) => self.monitor_page(sections, layer, cx),
+diff --git a/apps/settings/src/settings/cellular.rs b/apps/settings/src/settings/cellular.rs
+index d56ac67..ebc5dd9 100644
+--- a/apps/settings/src/settings/cellular.rs
++++ b/apps/settings/src/settings/cellular.rs
+@@ -64,6 +64,12 @@ const SEPARATOR: f32 = ROW_PAD + TILE + ROW_GAP;
+ 
+ /// What dmail's SIM slots are called.
+ const SLOTS: [&str; 2] = ["SIM 1", "SIM 2"];
++const NETWORK_MODES: [(&str, &str); 4] = [
++    ("5g-auto", "5G preferred"),
++    ("5g-only", "5G only"),
++    ("4g-only", "4G only"),
++    ("4g-auto", "4G auto"),
++];
+ 
+ impl Settings {
+     /// The Mobile network page's islands, top to bottom: the network and
+@@ -199,6 +205,40 @@ impl Settings {
+             })),
+         );
+ 
++        let cur_mode = state.network_mode.as_str();
++        let picked_mode = NETWORK_MODES
++            .iter()
++            .position(|(id, _)| *id == cur_mode)
++            .unwrap_or(0);
++        let mode_label = NETWORK_MODES[picked_mode].1;
++        let mode_row = self
++            .row(
++                "network-mode",
++                Some(Icon::Network),
++                "Preferred network type",
++                Some("Choose 5G or 4G radio mode".into()),
++                (true, true),
++            )
++            .child(self.value(say(mode_label)))
++            .child(self.chevron());
++        parts.push(
++            island(&self.look).child(self.live(mode_row, live, cx, move |this, _, cx| {
++                this.show(
++                    Dialog::Pick {
++                        title: "Preferred network type".into(),
++                        options: NETWORK_MODES.iter().map(|(_, label)| (*label).into()).collect(),
++                        picked: picked_mode,
++                        pick: Rc::new(|this, option, _, cx| {
++                            if let Some((mode_id, _)) = NETWORK_MODES.get(option) {
++                                this.set_network_mode((*mode_id).to_owned(), cx);
++                            }
++                        }),
++                    },
++                    cx,
++                )
++            })),
++        );
++
+         let mut network: Vec<Info> = Vec::new();
+         if state.modem == Modem::Registered {
+             if let Some(technology) = state.technology() {
+@@ -436,6 +476,33 @@ impl Settings {
+         .detach();
+     }
+ 
++    fn set_network_mode(&mut self, mode: String, cx: &mut Context<Self>) {
++        let Some(link) = self.mobile.link.clone() else {
++            return;
++        };
++        if self.mobile.state.network_mode == mode {
++            return;
++        }
++        let before = self.mobile.state.network_mode.clone();
++        self.mobile.state.network_mode = mode.clone();
++        cx.notify();
++        cx.spawn(async move |this, cx| {
++            if let Err(refusal) = link.set_network_mode(mode).await {
++                let _ = this.update(cx, |view, cx| {
++                    view.mobile.state.network_mode = before;
++                    view.note(
++                        fill(
++                            "Could not change network type: {why}",
++                            &[("why", &say(said(&refusal)))],
++                        ),
++                        cx,
++                    );
++                });
++            }
++        })
++        .detach();
++    }
++
+     fn set_sim_slot(&mut self, slot: u8, cx: &mut Context<Self>) {
+         let Some(link) = self.mobile.link.clone() else {
+             return;
+diff --git a/apps/settings/src/settings/system.rs b/apps/settings/src/settings/system.rs
+index 6d1e339..69457ac 100644
+--- a/apps/settings/src/settings/system.rs
++++ b/apps/settings/src/settings/system.rs
+@@ -8,7 +8,7 @@ use std::rc::Rc;
+ use std::time::Duration;
+ 
+ use denial_look::words::{fill, tr};
+-use denial_look_gpui::{Icon, icon, solid};
++use denial_look_gpui::{Icon, icon, island, say, solid};
+ use gpui::{
+     Context, Div, Focusable, ObjectFit, SharedString, Stateful, StyledImage, Window, div, img,
+     prelude::*, px,
+@@ -96,6 +96,9 @@ impl Settings {
+     pub(super) fn read_storage(&mut self, cx: &mut Context<Self>) {
+         let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+         self.storage.used = about::storage(&home);
++        let (zs, zc) = read_zram_state();
++        self.storage.zram_size = zs;
++        self.storage.zram_compr = zc;
+         if self.storage.counting.is_some() {
+             return;
+         }
+@@ -968,7 +971,7 @@ impl Settings {
+ 
+     /// How full the storage is, then what fills it: the home folder, and
+     /// the system, everything else.
+-    pub(super) fn storage_page(&self) -> Vec<Div> {
++    pub(super) fn storage_page(&self, layer: Layer, cx: &mut Context<Self>) -> Vec<Div> {
+         let Some((used, all)) = self.storage.used else {
+             return Vec::new();
+         };
+@@ -982,6 +985,58 @@ impl Settings {
+                 home.map(|home| used.saturating_sub(home)),
+             ),
+         ];
++        let zram_mb = (self.storage.zram_size / (1024 * 1024)) as u32;
++        let zram_opts: [(u32, &str); 4] = [
++            (0, "Off"),
++            (4096, "4 GB"),
++            (6144, "6 GB"),
++            (8192, "8 GB"),
++        ];
++        let picked = match zram_mb {
++            0 => 0,
++            m if m <= 5120 => 1,
++            m if m <= 7168 => 2,
++            _ => 3,
++        };
++        let zram_detail: SharedString = if self.storage.zram_busy {
++            tr("Applying…").into()
++        } else if self.storage.zram_size > 0 {
++            format!(
++                "{} · {}",
++                about::bytes(self.storage.zram_size),
++                about::bytes(self.storage.zram_compr)
++            )
++            .into()
++        } else {
++            tr("Off").into()
++        };
++        let zram_label = zram_opts[picked].1;
++        let live = layer.live() && !self.storage.zram_busy;
++        let zram_row = self
++            .row(
++                "zram-size",
++                Some(Icon::Settings),
++                tr("ZRAM memory extension"),
++                Some(zram_detail),
++                (true, true),
++            )
++            .child(self.value(say(zram_label)))
++            .child(self.chevron());
++        let zram_card = island(&self.look).child(self.live(zram_row, live, cx, move |this, _, cx| {
++            this.show(
++                Dialog::Pick {
++                    title: tr("ZRAM memory extension").into(),
++                    options: zram_opts.iter().map(|(_, label)| (*label).into()).collect(),
++                    picked,
++                    pick: Rc::new(move |this, option, _, cx| {
++                        if let Some((mb, _)) = zram_opts.get(option) {
++                            this.set_zram_size(*mb, cx);
++                        }
++                    }),
++                },
++                cx,
++            )
++        }));
+         vec![
+             self.storage_island(used, all),
+             self.chip_row(tr("What uses it")),
+@@ -994,9 +1049,54 @@ impl Settings {
+                         .child(self.value(size))
+                 },
+             ),
++            self.chip_row(tr("Memory")),
++            zram_card,
+         ]
+     }
+ 
++    fn set_zram_size(&mut self, mb: u32, cx: &mut Context<Self>) {
++        if self.storage.zram_busy {
++            return;
++        }
++        self.storage.zram_busy = true;
++        cx.notify();
++        cx.spawn(async move |this, cx| {
++            let res = cx
++                .background_spawn(async move {
++                    std::process::Command::new("sudo")
++                        .args(["-n", "/usr/local/sbin/matisse-zram-set", &mb.to_string()])
++                        .output()
++                })
++                .await;
++            let _ = this.update(cx, |view, cx| {
++                view.storage.zram_busy = false;
++                let (zs, zc) = read_zram_state();
++                view.storage.zram_size = zs;
++                view.storage.zram_compr = zc;
++                match res {
++                    Ok(out) if out.status.success() => {
++                        view.note(tr("ZRAM updated").to_owned(), cx);
++                    }
++                    Ok(out) => {
++                        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
++                        view.note(
++                            fill("Could not update ZRAM: {why}", &[("why", &msg)]),
++                            cx,
++                        );
++                    }
++                    Err(e) => {
++                        view.note(
++                            fill("Could not update ZRAM: {why}", &[("why", &e.to_string())]),
++                            cx,
++                        );
++                    }
++                }
++                cx.notify();
++            });
++        })
++        .detach();
++    }
++
+     /// Storage's line on the home screen.
+     pub(super) fn storage_summary(&self) -> Option<SharedString> {
+         let (used, all) = self.storage.used.or(self.about.facts.as_ref()?.storage)?;
+@@ -1073,3 +1173,15 @@ fn tr_city(zone: &str) -> String {
+         None => clock::city(zone),
+     }
+ }
++
++fn read_zram_state() -> (u64, u64) {
++    let size = std::fs::read_to_string("/sys/block/zram0/disksize")
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(0);
++    let compr = std::fs::read_to_string("/sys/block/zram0/mm_stat")
++        .ok()
++        .and_then(|v| v.split_whitespace().nth(1)?.parse::<u64>().ok())
++        .unwrap_or(0);
++    (size, compr)
++}
+diff --git a/apps/settings/src/words.rs b/apps/settings/src/words.rs
+index e1518cb..6843036 100644
+--- a/apps/settings/src/words.rs
++++ b/apps/settings/src/words.rs
+@@ -1954,6 +1954,18 @@ pub static CHINESE: &[(&str, &str)] = &[
+     ("Hotspot settings saved and restarted", "热点设置已保存并重启生效"),
+     ("Hotspot settings saved", "热点设置已保存"),
+     ("connected", "台已连接"),
++    // Mobile network mode & ZRAM.
++    ("Preferred network type", "首选网络类型"),
++    ("Choose 5G or 4G radio mode", "选择 5G 或 4G 网络模式"),
++    ("5G preferred", "5G 优先"),
++    ("5G only", "仅 5G"),
++    ("4G only", "仅 4G"),
++    ("4G auto", "4G 自动"),
++    ("Could not change network type: {why}", "无法切换网络类型：{why}"),
++    ("Memory", "内存"),
++    ("ZRAM memory extension", "ZRAM 内存扩展"),
++    ("ZRAM updated", "ZRAM 已更新"),
++    ("Could not update ZRAM: {why}", "无法更新 ZRAM：{why}"),
+ ];
+ 
+ #[cfg(test)]
+-- 
+2.43.0
+

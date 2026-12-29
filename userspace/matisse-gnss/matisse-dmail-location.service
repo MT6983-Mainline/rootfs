@@ -1,0 +1,15 @@
+[Unit]
+Description=Matisse MT6983 org.dmail (Location1/Modem1/Data1) D-Bus service
+After=dbus.service mtk-mnld.service ModemManager.service NetworkManager.service
+Wants=mtk-mnld.service ModemManager.service NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/matisse-dmail-locationd
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=matisse-gnss
+StateDirectory=matisse-dmail
+
+[Install]
+WantedBy=multi-user.target

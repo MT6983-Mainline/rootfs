@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=个人热点 (Hotspot)
+Comment=开启、关闭或配置 wlan_ap0 并发 Wi-Fi 热点
+Exec=/usr/local/bin/matisse-hotspot-toggle
+Icon=network-wireless-hotspot
+Terminal=false
+StartupNotify=false
+Categories=Settings;Network;

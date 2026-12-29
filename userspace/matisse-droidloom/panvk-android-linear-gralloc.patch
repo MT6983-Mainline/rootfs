@@ -1,0 +1,66 @@
+--- src/util/u_gralloc/u_gralloc_fallback.c.orig	2026-12-22 23:42:40.282242640 +0800
++++ src/util/u_gralloc/u_gralloc_fallback.c	2026-12-22 23:42:40.309716455 +0800
+@@ -58,6 +58,10 @@
+       return -EINVAL;
+ 
+    if (!gr_mod || !gr_mod->lock_ycbcr) {
++      /* 无旧版 gralloc0 模块时，IMPLEMENTATION_DEFINED 需返回 -EAGAIN 以回退按 RGBX_8888 处理 */
++      if (hnd->hal_format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
++         return -EAGAIN;
++
+       return -EINVAL;
+    }
+ 
+@@ -142,7 +146,8 @@
+    }
+ 
+    out->drm_fourcc = drm_fourcc;
+-   out->modifier = DRM_FORMAT_MOD_INVALID;
++   /* 容器 minigbm 使用显式线性 DMA-heap 分配器，fallback 路径默认返回 DRM_FORMAT_MOD_LINEAR */
++   out->modifier = DRM_FORMAT_MOD_LINEAR;
+    out->num_planes = num_planes;
+    out->fds[0] = hnd->handle->data[0];
+    out->strides[0] = stride;
+--- src/util/u_gralloc/u_gralloc_internal.c.orig	2026-12-22 23:42:40.283244072 +0800
++++ src/util/u_gralloc/u_gralloc_internal.c	2026-12-22 23:42:40.309837626 +0800
+@@ -98,6 +98,7 @@
+       bpp = 2;
+       break;
+    case HAL_PIXEL_FORMAT_STENCIL_8:
++   case 0x38: /* HAL_PIXEL_FORMAT_R8 / AHARDWAREBUFFER_FORMAT_R8_UNORM */
+       bpp = 1;
+       break;
+    default:
+@@ -136,6 +137,7 @@
+     * value.
+     */
+    case HAL_PIXEL_FORMAT_STENCIL_8:
++   case 0x38: /* HAL_PIXEL_FORMAT_R8 / AHARDWAREBUFFER_FORMAT_R8_UNORM */
+       return DRM_FORMAT_R8;
+    case HAL_PIXEL_FORMAT_DEPTH_16:
+       return DRM_FORMAT_R16;
+--- src/vulkan/runtime/vk_android.c.orig	2026-12-22 23:42:40.284083425 +0800
++++ src/vulkan/runtime/vk_android.c	2026-12-22 23:42:40.310192507 +0800
+@@ -179,7 +179,10 @@
+       VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+    out->pPlaneLayouts = out_layouts;
+ 
+-   out->drmFormatModifier = info.modifier;
++   /* 若 gralloc 未返回显式 modifier，回退为 DRM_FORMAT_MOD_LINEAR 避免下游 mod_handler 为空 */
++   out->drmFormatModifier = (info.modifier == DRM_FORMAT_MOD_INVALID)
++                               ? DRM_FORMAT_MOD_LINEAR
++                               : info.modifier;
+    out->drmFormatModifierPlaneCount = info.num_planes;
+    for (size_t i = 0; i < info.num_planes; i++) {
+       out_layouts[i].offset = info.offsets[i];
+--- src/panfrost/vulkan/panvk_image.c.orig	2026-12-22 23:42:40.285357017 +0800
++++ src/panfrost/vulkan/panvk_image.c	2026-12-22 23:42:40.310488498 +0800
+@@ -469,6 +469,8 @@
+ 
+    const struct pan_mod_handler *mod_handler =
+       pan_mod_get_handler(arch, image->vk.drm_format_mod);
++   if (!mod_handler)
++      return panvk_error(image->vk.base.device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+    const bool should_checksum =
+       arch >= 10 && panvk_should_checksum(image, pCreateInfo);
+    image->crc_safe_external = should_checksum && wsi_info != NULL;

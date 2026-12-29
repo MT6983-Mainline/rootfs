@@ -1,0 +1,13 @@
+[Unit]
+Description=Microtrust TEEI daemon (matisse mainline)
+ConditionPathExists=/dev/tz_vfs
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/teed -v -r 93feffccd8ca11e796c7c7a21acb4932 -t 7778c03fc30c4dd0a319ea29643d4d4b -t c09c9c5daa504b78b0e46eda61556c3a -t c1882f2d885e4e13a8c8e2622461b2fa
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

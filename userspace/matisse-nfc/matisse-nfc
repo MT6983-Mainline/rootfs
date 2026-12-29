@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""matisse-nfc: 基于 Linux Generic Netlink (nfc) 的轻量 NFC/NCI 控制与读卡工具。
+
+零外部依赖，直接与主线 nxp-nci-i2c 注册的 /sys/class/nfc/nfc0 交互。
+"""
+import errno
+import os
+import socket
+import struct
+import sys
+import time
+
+# Netlink 基础常量
+NETLINK_GENERIC = 16
+GENL_ID_CTRL = 0x10
+NLM_F_REQUEST = 1
+NLM_F_ACK = 4
+NLM_F_DUMP = 0x300
+NLMSG_ERROR = 2
+NLMSG_DONE = 3
+
+# CTRL 命令与属性
+CTRL_CMD_GETFAMILY = 3
+CTRL_ATTR_FAMILY_ID = 1
+CTRL_ATTR_FAMILY_NAME = 2
+
+# Linux include/uapi/linux/nfc.h
+NFC_CMD_GET_DEVICE = 1
+NFC_CMD_DEV_UP = 2
+NFC_CMD_DEV_DOWN = 3
+NFC_CMD_DEP_LINK_UP = 4
+NFC_CMD_DEP_LINK_DOWN = 5
+NFC_CMD_START_POLL = 6
+NFC_CMD_STOP_POLL = 7
+NFC_CMD_GET_TARGET = 8
+
+NFC_ATTR_DEVICE_INDEX = 1
+NFC_ATTR_DEVICE_NAME = 2
+NFC_ATTR_PROTOCOLS = 3
+NFC_ATTR_TARGET_INDEX = 4
+NFC_ATTR_TARGET_SENS_RES = 5
+NFC_ATTR_TARGET_SEL_RES = 6
+NFC_ATTR_TARGET_NFCID1 = 7
+NFC_ATTR_TARGET_SENSB_RES = 8
+NFC_ATTR_TARGET_SENSF_RES = 9
+NFC_ATTR_RF_MODE = 11
+NFC_ATTR_DEVICE_POWERED = 12
+NFC_ATTR_IM_PROTOCOLS = 13
+NFC_ATTR_TM_PROTOCOLS = 14
+NFC_ATTR_TARGET_ISO15693_UID = 27
+
+NFC_PROTO_JEWEL_MASK = 1 << 0
+NFC_PROTO_MIFARE_MASK = 1 << 1
+NFC_PROTO_FELICA_MASK = 1 << 2
+NFC_PROTO_ISO14443_MASK = 1 << 3
+NFC_PROTO_NFC_DEP_MASK = 1 << 4
+NFC_PROTO_ISO14443_B_MASK = 1 << 5
+NFC_PROTO_ISO15693_MASK = 1 << 6
+
+PROTO_NAMES = [
+    (NFC_PROTO_JEWEL_MASK, "Jewel"),
+    (NFC_PROTO_MIFARE_MASK, "MIFARE"),
+    (NFC_PROTO_FELICA_MASK, "FeliCa"),
+    (NFC_PROTO_ISO14443_MASK, "ISO14443A"),
+    (NFC_PROTO_NFC_DEP_MASK, "NFC-DEP"),
+    (NFC_PROTO_ISO14443_B_MASK, "ISO14443B"),
+    (NFC_PROTO_ISO15693_MASK, "ISO15693"),
+]
+
+
+def nla_align(n: int) -> int:
+    return (n + 3) & ~3
+
+
+def nla(attr_type: int, payload: bytes) -> bytes:
+    ln = 4 + len(payload)
+    pad = b"\x00" * (nla_align(ln) - ln)
+    return struct.pack("<HH", ln, attr_type) + payload + pad
+
+
+def parse_attrs(data: bytes) -> dict:
+    attrs = {}
+    off = 0
+    while off + 4 <= len(data):
+        ln, t = struct.unpack_from("<HH", data, off)
+        if ln < 4 or off + ln > len(data):
+            break
+        attrs[t & 0x3FFF] = data[off + 4 : off + ln]
+        off += nla_align(ln)
+    return attrs
+
+
+def fmt_protos(mask: int) -> str:
+    names = [name for bit, name in PROTO_NAMES if mask & bit]
+    return ",".join(names) if names else "none"
+
+
+class GenlClient:
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)
+        self.sock.bind((0, 0))
+        self.sock.settimeout(5.0)
+        self.seq = 1
+        self.nfc_family = self._resolve_family("nfc")
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def request(self, nl_type: int, cmd: int, attrs: bytes = b"", flags: int = NLM_F_ACK):
+        seq = self.seq
+        self.seq += 1
+        genl = struct.pack("<BBH", cmd, 1, 0)
+        payload = genl + attrs
+        hdr = struct.pack("<IHHII", 16 + len(payload), nl_type, NLM_F_REQUEST | flags, seq, 0)
+        self.sock.send(hdr + payload)
+
+        msgs = []
+        while True:
+            buf = self.sock.recv(65536)
+            off = 0
+            done = False
+            while off + 16 <= len(buf):
+                nlen, ntype, nflags, nseq, _npid = struct.unpack_from("<IHHII", buf, off)
+                if nlen < 16 or off + nlen > len(buf):
+                    break
+                body = buf[off + 16 : off + nlen]
+                off += nla_align(nlen)
+                if ntype == NLMSG_ERROR:
+                    err = struct.unpack_from("<i", body, 0)[0]
+                    if err != 0:
+                        raise OSError(-err, os.strerror(-err))
+                    return msgs
+                if ntype == NLMSG_DONE:
+                    return msgs
+                msgs.append((ntype, body[4:]))
+                if not (nflags & 2):  # NLM_F_MULTI
+                    done = True
+            if done and not (flags & NLM_F_DUMP):
+                return msgs
+
+    def _resolve_family(self, name: str) -> int:
+        msgs = self.request(
+            GENL_ID_CTRL,
+            CTRL_CMD_GETFAMILY,
+            nla(CTRL_ATTR_FAMILY_NAME, name.encode() + b"\x00"),
+            flags=0,
+        )
+        for _t, body in msgs:
+            attrs = parse_attrs(body)
+            if CTRL_ATTR_FAMILY_ID in attrs:
+                return struct.unpack("<H", attrs[CTRL_ATTR_FAMILY_ID][:2])[0]
+        raise RuntimeError(f"未找到 Generic Netlink family: {name}")
+
+    def get_devices(self) -> list:
+        msgs = self.request(self.nfc_family, NFC_CMD_GET_DEVICE, flags=NLM_F_DUMP)
+        devs = []
+        for _t, body in msgs:
+            a = parse_attrs(body)
+            if NFC_ATTR_DEVICE_INDEX not in a:
+                continue
+            devs.append(
+                {
+                    "index": struct.unpack("<I", a[NFC_ATTR_DEVICE_INDEX][:4])[0],
+                    "name": a.get(NFC_ATTR_DEVICE_NAME, b"").rstrip(b"\x00").decode(errors="ignore"),
+                    "protocols": struct.unpack("<I", a.get(NFC_ATTR_PROTOCOLS, b"\x00\x00\x00\x00")[:4])[0],
+                    "powered": bool(a.get(NFC_ATTR_DEVICE_POWERED, b"\x00")[0]),
+                    "rf_mode": a.get(NFC_ATTR_RF_MODE, b"\xff")[0],
+                }
+            )
+        return devs
+
+    def dev_up(self, idx: int) -> None:
+        self.request(self.nfc_family, NFC_CMD_DEV_UP, nla(NFC_ATTR_DEVICE_INDEX, struct.pack("<I", idx)))
+
+    def dev_down(self, idx: int) -> None:
+        self.request(self.nfc_family, NFC_CMD_DEV_DOWN, nla(NFC_ATTR_DEVICE_INDEX, struct.pack("<I", idx)))
+
+    def start_poll(self, idx: int, protos: int) -> None:
+        attrs = nla(NFC_ATTR_DEVICE_INDEX, struct.pack("<I", idx)) + nla(
+            NFC_ATTR_PROTOCOLS, struct.pack("<I", protos)
+        )
+        self.request(self.nfc_family, NFC_CMD_START_POLL, attrs)
+
+    def stop_poll(self, idx: int) -> None:
+        self.request(self.nfc_family, NFC_CMD_STOP_POLL, nla(NFC_ATTR_DEVICE_INDEX, struct.pack("<I", idx)))
+
+    def get_targets(self, idx: int) -> list:
+        msgs = self.request(
+            self.nfc_family,
+            NFC_CMD_GET_TARGET,
+            nla(NFC_ATTR_DEVICE_INDEX, struct.pack("<I", idx)),
+            flags=NLM_F_DUMP,
+        )
+        out = []
+        for _t, body in msgs:
+            a = parse_attrs(body)
+            item = {}
+            if NFC_ATTR_TARGET_INDEX in a:
+                item["index"] = struct.unpack("<I", a[NFC_ATTR_TARGET_INDEX][:4])[0]
+            if NFC_ATTR_PROTOCOLS in a:
+                item["protocols"] = fmt_protos(struct.unpack("<I", a[NFC_ATTR_PROTOCOLS][:4])[0])
+            if NFC_ATTR_TARGET_SENS_RES in a:
+                item["atqa"] = a[NFC_ATTR_TARGET_SENS_RES].hex()
+            if NFC_ATTR_TARGET_SEL_RES in a:
+                item["sak"] = a[NFC_ATTR_TARGET_SEL_RES].hex()
+            if NFC_ATTR_TARGET_NFCID1 in a:
+                item["uid"] = a[NFC_ATTR_TARGET_NFCID1].hex(":")
+            if NFC_ATTR_TARGET_SENSB_RES in a:
+                item["sensb"] = a[NFC_ATTR_TARGET_SENSB_RES].hex()
+            if NFC_ATTR_TARGET_SENSF_RES in a:
+                item["sensf"] = a[NFC_ATTR_TARGET_SENSF_RES].hex()
+            if NFC_ATTR_TARGET_ISO15693_UID in a:
+                item["iso15693_uid"] = a[NFC_ATTR_TARGET_ISO15693_UID].hex(":")
+            out.append(item)
+        return out
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    cli = GenlClient()
+    try:
+        devs = cli.get_devices()
+        if not devs:
+            print("错误: 未发现 NFC 控制器", file=sys.stderr)
+            return 1
+        d = devs[0]
+        idx = d["index"]
+
+        if cmd == "status":
+            for dev in devs:
+                print(
+                    f"dev={dev['name']} index={dev['index']} powered={int(dev['powered'])} "
+                    f"rf_mode={dev['rf_mode']} protocols=0x{dev['protocols']:x} ({fmt_protos(dev['protocols'])})"
+                )
+            return 0
+
+        if cmd == "up":
+            try:
+                cli.dev_up(idx)
+            except OSError as e:
+                if e.errno != errno.EALREADY:
+                    raise
+            print(f"{d['name']} DEV_UP OK")
+            return 0
+
+        if cmd == "down":
+            try:
+                cli.dev_down(idx)
+            except OSError as e:
+                if e.errno != errno.EALREADY:
+                    raise
+            print(f"{d['name']} DEV_DOWN OK")
+            return 0
+
+        if cmd == "stop":
+            try:
+                cli.stop_poll(idx)
+            except OSError as e:
+                if e.errno not in (errno.EINVAL, errno.EBUSY, errno.ENODEV):
+                    raise
+            print(f"{d['name']} STOP_POLL OK")
+            return 0
+
+        if cmd == "poll":
+            dur = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
+            try:
+                cli.dev_up(idx)
+            except OSError as e:
+                if e.errno != errno.EALREADY:
+                    raise
+            protos = d["protocols"] or (
+                NFC_PROTO_ISO14443_MASK
+                | NFC_PROTO_ISO14443_B_MASK
+                | NFC_PROTO_FELICA_MASK
+                | NFC_PROTO_MIFARE_MASK
+                | NFC_PROTO_ISO15693_MASK
+            )
+            cli.start_poll(idx, protos)
+            print(f"{d['name']} START_POLL OK ({fmt_protos(protos)}), 监听 {dur:.1f}s...")
+            deadline = time.monotonic() + dur
+            found = []
+            while time.monotonic() < deadline:
+                found = cli.get_targets(idx)
+                if found:
+                    break
+                time.sleep(0.2)
+            if found:
+                for t in found:
+                    print("TARGET:", " ".join(f"{k}={v}" for k, v in t.items()))
+            else:
+                print("未检测到 NFC 卡片（RF 发现正常等待中）")
+            try:
+                cli.stop_poll(idx)
+            except OSError:
+                pass
+            return 0
+
+        print("用法: matisse-nfc {status|up|down|poll [sec]|stop}")
+        return 2
+    finally:
+        cli.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

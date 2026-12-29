@@ -1,0 +1,5 @@
+# 避免 iio-sensor-proxy 将后置 tcs3408_back 误作主环境光传感器覆盖前置 tcs3701_als
+ACTION=="add|change", SUBSYSTEM=="iio", ATTR{name}=="matisse-back-als", ENV{IIO_SENSOR_PROXY_TYPE}=""
+
+# 为 SCP Elliptic 虚拟距离传感器提供 iio-sensor-proxy 所需的近距阈值（1=近距, 0=远距）
+ACTION=="add|change", SUBSYSTEM=="iio", ATTR{name}=="matisse-prox", ENV{PROXIMITY_NEAR_LEVEL}="1"

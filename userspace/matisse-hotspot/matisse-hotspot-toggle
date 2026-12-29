@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# 桌面图形化个人热点开关与配置工具（优先使用 zenity，无图形环境回退 CLI）
+set -euo pipefail
+
+CONF="/etc/matisse-hotspot.conf"
+
+load_conf() {
+  SSID="Matisse-Hotspot"
+  PASSPHRASE="matisse1234"
+  BAND="2.4"
+  CHANNEL="6"
+  SUBNET="192.168.43"
+  IFACE="wlan_ap0"
+  if [[ -r "$CONF" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONF"
+  fi
+}
+
+is_active() {
+  systemctl is-active --quiet matisse-hotspot.service
+}
+
+show_error() {
+  local title="$1"
+  local msg="$2"
+  if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v zenity >/dev/null 2>&1; then
+    zenity --error --title="$title" --width=360 --text="$msg" || true
+  else
+    echo "$title: $msg" >&2
+  fi
+}
+
+show_info() {
+  local title="$1"
+  local msg="$2"
+  if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] && command -v zenity >/dev/null 2>&1; then
+    zenity --info --title="$title" --width=360 --text="$msg" || true
+  else
+    echo "$title: $msg"
+  fi
+}
+
+start_hotspot() {
+  if ! systemctl start matisse-hotspot.service; then
+    local log
+    log="$(journalctl -u matisse-hotspot.service -n 10 --no-pager 2>/dev/null || echo "无日志")"
+    show_error "热点启动失败" "无法启动 matisse-hotspot.service：\n\n$log"
+    return 1
+  fi
+  load_conf
+  show_info "热点已开启" "名称 (SSID)：${SSID}\n密码：${PASSPHRASE}\n频段：${BAND} GHz\n网关：${SUBNET}.1/24"
+}
+
+stop_hotspot() {
+  if ! systemctl stop matisse-hotspot.service; then
+    local log
+    log="$(journalctl -u matisse-hotspot.service -n 10 --no-pager 2>/dev/null || echo "无日志")"
+    show_error "热点关闭失败" "无法停止 matisse-hotspot.service：\n\n$log"
+    return 1
+  fi
+  show_info "热点已关闭" "热点与 NAT 共享已停止。"
+}
+
+edit_config() {
+  load_conf
+  local out
+  out="$(zenity --forms --title="修改热点配置" --width=360 \
+    --text="当前：${SSID} / ${BAND} GHz（密码至少 8 位）" \
+    --add-entry="热点名称 (SSID)" \
+    --add-password="热点密码 (≥8位)" \
+    --add-combo="频段 (2.4 或 5)" \
+    --combo-values="2.4|5" 2>/dev/null)" || return 0
+
+  local new_ssid new_psk new_band new_ch
+  IFS='|' read -r new_ssid new_psk new_band <<< "$out"
+  [[ -z "$new_ssid" ]] && new_ssid="$SSID"
+  [[ -z "$new_psk" ]] && new_psk="$PASSPHRASE"
+  [[ -z "$new_band" ]] && new_band="$BAND"
+
+  if [[ ${#new_psk} -lt 8 ]]; then
+    show_error "参数错误" "热点密码长度必须至少为 8 位！"
+    return 1
+  fi
+  if [[ "$new_band" == "5" ]]; then
+    new_ch="36"
+  else
+    new_band="2.4"
+    new_ch="6"
+  fi
+
+  cat > "$CONF" <<CFG
+# Redmi K50 Pro (matisse) 并发热点配置
+SSID="${new_ssid}"
+PASSPHRASE="${new_psk}"
+BAND="${new_band}"
+CHANNEL="${new_ch}"
+SUBNET="${SUBNET}"
+IFACE="${IFACE}"
+CFG
+
+  if is_active; then
+    if ! systemctl restart matisse-hotspot.service; then
+      local log
+      log="$(journalctl -u matisse-hotspot.service -n 10 --no-pager 2>/dev/null || echo "无日志")"
+      show_error "配置已保存但重启失败" "$log"
+      return 1
+    fi
+    show_info "已更新并重启热点" "名称 (SSID)：${new_ssid}\n密码：${new_psk}\n频段：${new_band} GHz"
+  else
+    show_info "配置已保存" "名称 (SSID)：${new_ssid}\n密码：${new_psk}\n频段：${new_band} GHz\n下次开启热点时生效。"
+  fi
+}
+
+show_detail() {
+  load_conf
+  local st_txt="已关闭"
+  is_active && st_txt="已开启"
+  local detail
+  detail="$(/usr/local/sbin/matisse-hotspot status 2>/dev/null || echo "state=${st_txt}")"
+  show_info "个人热点详细状态" "服务状态：${st_txt}\n\n${detail}"
+}
+
+# 无图形环境时回退 CLI 直接切换
+if [[ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]] || ! command -v zenity >/dev/null 2>&1; then
+  if is_active; then
+    stop_hotspot
+  else
+    start_hotspot
+  fi
+  exit 0
+fi
+
+# 图形交互主界面
+load_conf
+if is_active; then
+  STATE_LABEL="已开启"
+  TOGGLE_LABEL="关闭热点"
+else
+  STATE_LABEL="已关闭"
+  TOGGLE_LABEL="开启热点"
+fi
+
+CLIENTS="0"
+if ip link show "$IFACE" >/dev/null 2>&1; then
+  CLIENTS="$(iw dev "$IFACE" station dump 2>/dev/null | grep -c '^Station ' || true)"
+fi
+
+CHOICE="$(zenity --list --title="个人热点 (Hotspot)" --width=360 --height=320 \
+  --text="状态：${STATE_LABEL}\n名称：${SSID}   密码：${PASSPHRASE}\n频段：${BAND} GHz   网关：${SUBNET}.1/24\n已连接设备：${CLIENTS} 台" \
+  --column="操作" \
+  "$TOGGLE_LABEL" \
+  "修改名称/密码/频段" \
+  "查看详细状态" 2>/dev/null)" || exit 0
+
+case "$CHOICE" in
+  "开启热点") start_hotspot ;;
+  "关闭热点") stop_hotspot ;;
+  "修改名称/密码/频段") edit_config ;;
+  "查看详细状态") show_detail ;;
+esac

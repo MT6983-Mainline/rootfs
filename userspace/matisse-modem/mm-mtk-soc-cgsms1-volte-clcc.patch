@@ -1,0 +1,199 @@
+diff --git a/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c b/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
+index 0510655..12e8e29 100644
+--- a/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
++++ b/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
+@@ -797,7 +797,7 @@ mipc_handshake (gint            fd,
+             g_autoptr(GError)  sub_error = NULL;
+             guint32           sub_result = G_MAXUINT32;
+ 
+-            if (inds[i] >= 0x4200 && inds[i] < 0x4300 &&
++            if ((inds[i] == 0x4008 || (inds[i] >= 0x4200 && inds[i] < 0x4300)) &&
+                 g_strcmp0 (g_getenv ("QQC_MIPC_IMS_DIAGNOSTICS"), "1") != 0)
+                 continue;
+             requested++;
+diff --git a/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c b/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
+index 710d640..b499d4c 100644
+--- a/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
++++ b/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
+@@ -14,11 +14,13 @@
+ #include "mm-broadband-modem.h"
+ #include "mm-broadband-modem-mtk-soc.h"
+ #include "mm-iface-modem.h"
++#include "mm-iface-modem-voice.h"
+ #include "mm-log-object.h"
+ #include "mm-modem-helpers.h"
+ #include "mm-port-serial-at.h"
+ 
+ static void iface_modem_init (MMIfaceModemInterface *iface);
++static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
+ static void load_signal_quality (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data);
+ static guint load_signal_quality_finish (MMIfaceModem *self, GAsyncResult *res, GError **error);
+ 
+@@ -26,7 +28,8 @@ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkSoc,
+                         mm_broadband_modem_mtk_soc,
+                         MM_TYPE_BROADBAND_MODEM,
+                         0,
+-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init))
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
+ 
+ typedef struct {
+     GPtrArray *sim_slots;
+@@ -611,6 +614,90 @@ load_current_capabilities_finish (MMIfaceModem  *self,
+     return (MMModemCapability) g_task_propagate_int (G_TASK (res), error);
+ }
+ 
++
++/*****************************************************************************/
++/* Voice: normalize MTK VoLTE +CLCC mode 20/21 -> 0 (standard voice)         */
++
++static gboolean
++modem_voice_load_call_list_finish (MMIfaceModemVoice  *self,
++                                   GAsyncResult       *res,
++                                   GList             **out_call_info_list,
++                                   GError            **error)
++{
++    GList  *call_info_list;
++    GError *inner_error = NULL;
++
++    call_info_list = g_task_propagate_pointer (G_TASK (res), &inner_error);
++    if (inner_error) {
++        g_assert (!call_info_list);
++        g_propagate_error (error, inner_error);
++        return FALSE;
++    }
++
++    *out_call_info_list = call_info_list;
++    return TRUE;
++}
++
++static void
++mtk_soc_clcc_ready (MMBaseModem  *self,
++                    GAsyncResult *res,
++                    GTask        *task)
++{
++    const gchar        *response;
++    g_autoptr(GRegex)   r = NULL;
++    g_autofree gchar   *normalized = NULL;
++    GError             *error = NULL;
++    GList              *call_info_list = NULL;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (!response) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++
++    /* MTK NR16 reports VoLTE voice calls with +CLCC mode 20 (or 21).
++     * Map them to standard 3GPP voice mode 0 before reusing upstream parser. */
++    r = g_regex_new ("(\\+CLCC:\\s*\\d+,\\s*\\d+,\\s*\\d+,\\s*)(?:20|21)(\\s*,)",
++                     G_REGEX_RAW | G_REGEX_MULTILINE, 0, NULL);
++    normalized = r ? g_regex_replace (r, response, -1, 0, "\\g<1>0\\2", 0, NULL) : NULL;
++
++    if (!mm_3gpp_parse_clcc_response (normalized ? normalized : response,
++                                      self,
++                                      &call_info_list,
++                                      &error)) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++
++    g_task_return_pointer (task, call_info_list, (GDestroyNotify) mm_3gpp_call_info_list_free);
++    g_object_unref (task);
++}
++
++static void
++modem_voice_load_call_list (MMIfaceModemVoice   *self,
++                            GAsyncReadyCallback  callback,
++                            gpointer             user_data)
++{
++    GTask *task;
++
++    task = g_task_new (self, NULL, callback, user_data);
++    mm_base_modem_at_command (MM_BASE_MODEM (self),
++                              "+CLCC",
++                              5,
++                              FALSE,
++                              (GAsyncReadyCallback) mtk_soc_clcc_ready,
++                              task);
++}
++
++static void
++iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
++{
++    iface->load_call_list = modem_voice_load_call_list;
++    iface->load_call_list_finish = modem_voice_load_call_list_finish;
++}
++
+ static void
+ iface_modem_init (MMIfaceModemInterface *iface)
+ {
+@@ -653,6 +740,7 @@ parse_ecsq_rsrp (const gchar *response,
+         g_auto(GStrv) fields = NULL;
+         guint n;
+         gint rsrq_raw, rsrp_raw;
++        gint act = 0;
+ 
+         if (!g_str_has_prefix (line, "+ECSQ: "))
+             continue;
+@@ -660,14 +748,23 @@ parse_ecsq_rsrp (const gchar *response,
+         fields = g_strsplit (line + strlen ("+ECSQ: "), ",", -1);
+         for (n = 0; fields[n]; n++)
+             ;
+-        /* The serving-RAT line carries all 13 fields; shorter lines are for
+-         * RATs the modem is not using and have sentinel values. */
+-        if (n < 13)
++        /* MT6983 (NR16) reports LTE serving RAT in 10 fields:
++         * +ECSQ: 27,50,-337,1,1,-26,-363,4096,87,40
++         * while 5G NR / older MT6895 reports 13+ fields.
++         * In both cases fields[5] is RSRQ*4 and fields[6] is RSRP*4. */
++        if (n < 8)
+             continue;
+         if (!mm_get_int_from_str (g_strstrip (fields[5]), &rsrq_raw) ||
+             !mm_get_int_from_str (g_strstrip (fields[6]), &rsrp_raw))
+             continue;
+-        if (rsrp_raw == 32767 || rsrp_raw == -512 || rsrp_raw == 0)
++        mm_get_int_from_str (g_strstrip (fields[7]), &act);
++        /* Skip sentinel / invalid rows (1, 0, -512, 32767) and non-LTE/NR dummy rows */
++        if (rsrp_raw == 32767 || rsrp_raw == -512 || rsrp_raw == 0 || rsrp_raw == 1)
++            continue;
++        if (rsrp_raw >= 0 || rsrp_raw < -640)
++            continue;
++        /* Prefer LTE (4096) / NR (32768) or 13-field rows */
++        if (n < 10 && act != 4096 && act != 32768)
+             continue;
+ 
+         *out_rsrp = rsrp_raw / 4;
+@@ -776,6 +873,12 @@ static const gchar *mtk_soc_ignored_urcs[] = {
+     "\\+EIMSPDIS:\\s*(.*)",
+     "\\+ESIPREGINFO:\\s*(.*)",
+     "\\+ENAPTR:\\s*(.*)",
++    "\\+ECPI:\\s*(.*)",
++    "\\+EAIC:\\s*(.*)",
++    "\\+ECONF:\\s*(.*)",
++    "\\+ESPEECH:\\s*(.*)",
++    "\\+EIMSESS:\\s*(.*)",
++    "\\+EIMSPS:\\s*(.*)",
+ };
+ 
+ static void
+@@ -881,7 +984,7 @@ cgsms_ready (MMBaseModem *self,
+     g_autoptr(GError) error = NULL;
+ 
+     if (mm_base_modem_at_command_finish (self, res, &error)) {
+-        mm_obj_dbg (cgsms->self, "SMS bearer set to packet-domain preferred (+CGSMS=3)");
++        mm_obj_dbg (cgsms->self, "SMS bearer set to circuit-switched (+CGSMS=1)");
+         cgsms_finished (cgsms);
+         return;
+     }
+@@ -903,7 +1006,7 @@ cgsms_ready (MMBaseModem *self,
+ static gboolean
+ cgsms_retry_idle (MtkSocCgsmsContext *cgsms)
+ {
+-    mm_base_modem_at_command (MM_BASE_MODEM (cgsms->self), "+CGSMS=3", 3, FALSE,
++    mm_base_modem_at_command (MM_BASE_MODEM (cgsms->self), "+CGSMS=1", 3, FALSE,
+                               (GAsyncReadyCallback) cgsms_ready, cgsms);
+     return G_SOURCE_REMOVE;
+ }

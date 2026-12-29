@@ -1,0 +1,14 @@
+// 允许 wheel 组本地活跃用户免密设置系统时间、时区、NTP、语言与主机名
+polkit.addRule(function (action, subject) {
+    var allowed = [
+        "org.freedesktop.timedate1.set-time",
+        "org.freedesktop.timedate1.set-timezone",
+        "org.freedesktop.timedate1.set-ntp",
+        "org.freedesktop.locale1.set-locale",
+        "org.freedesktop.hostname1.set-static-hostname"
+    ];
+    if (allowed.indexOf(action.id) >= 0 && subject.local && subject.active &&
+            subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

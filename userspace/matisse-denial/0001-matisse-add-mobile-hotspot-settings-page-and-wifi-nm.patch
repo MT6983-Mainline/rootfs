@@ -1,0 +1,717 @@
+From 30a81d00f0fa375169415305efbf8148e9cff670 Mon Sep 17 00:00:00 2001
+From: voidcode100 <spunckcore@gmail.com>
+Date: Fri, 25 Dec 2026 12:52:16 +0800
+Subject: [PATCH 1/2] matisse: add mobile hotspot settings page and wifi nm
+ tweaks
+
+---
+ apps/settings/src/catalog.rs          |   7 +-
+ apps/settings/src/hotspot.rs          | 213 ++++++++++++++++++
+ apps/settings/src/main.rs             |   1 +
+ apps/settings/src/settings.rs         |   6 +
+ apps/settings/src/settings/home.rs    |   1 +
+ apps/settings/src/settings/hotspot.rs | 308 ++++++++++++++++++++++++++
+ apps/settings/src/wifi/nm.rs          |  12 +-
+ apps/settings/src/words.rs            |  11 +
+ 8 files changed, 555 insertions(+), 4 deletions(-)
+ create mode 100644 apps/settings/src/hotspot.rs
+ create mode 100644 apps/settings/src/settings/hotspot.rs
+
+diff --git a/apps/settings/src/catalog.rs b/apps/settings/src/catalog.rs
+index a5e6a50..a65293a 100644
+--- a/apps/settings/src/catalog.rs
++++ b/apps/settings/src/catalog.rs
+@@ -30,6 +30,8 @@ pub enum Content {
+     Settings(&'static [Section]),
+     /// The phone's Wi-Fi, through its manager: screens of their own.
+     Wifi,
++    /// Concurrent AP hotspot through matisse-hotspot.service.
++    Hotspot,
+     /// The modem, through dmail.
+     Mobile,
+     /// The GPS through dmail, and the apps' answers to Denial's location
+@@ -342,7 +344,7 @@ pub static GROUPS: &[Group] = &[
+                 title: "Hotspot",
+                 icon: Icon::Hotspot,
+                 summary: "Share this phone's connection",
+-                content: Content::Unavailable,
++                content: Content::Hotspot,
+             },
+         ],
+     },
+@@ -1483,7 +1485,7 @@ pub fn shown(page: &Page) -> bool {
+         Content::Mobile => MOBILE.load(Ordering::Relaxed),
+         Content::Bluetooth => BLUETOOTH.load(Ordering::Relaxed),
+         // A hotspot shares over Wi-Fi.
+-        Content::Unavailable if page.id == "hotspot" => WIFI.load(Ordering::Relaxed),
++        Content::Hotspot => WIFI.load(Ordering::Relaxed),
+         Content::Monitor(_) => MONITOR.load(Ordering::Relaxed),
+         Content::Plugins => crate::plugins::available(),
+         Content::Lights => LIGHTS.load(Ordering::Relaxed),
+@@ -1657,6 +1659,7 @@ pub fn items() -> impl Iterator<Item = (&'static Page, &'static Section, &'stati
+             | Content::AboutDenial
+             | Content::Storage
+             | Content::Hidden(_)
++            | Content::Hotspot
+             | Content::Unavailable => &[],
+         };
+         sections
+diff --git a/apps/settings/src/hotspot.rs b/apps/settings/src/hotspot.rs
+new file mode 100644
+index 0000000..9e2f536
+--- /dev/null
++++ b/apps/settings/src/hotspot.rs
+@@ -0,0 +1,213 @@
++//! 并发 Wi-Fi 热点后端控制：读写 /etc/matisse-hotspot.conf，
++//! 并通过 systemctl 启停/重启 matisse-hotspot.service。
++
++use std::process::Command;
++
++pub const CONF_PATH: &str = "/etc/matisse-hotspot.conf";
++pub const SERVICE_NAME: &str = "matisse-hotspot.service";
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct State {
++    pub active: bool,
++    pub iface: String,
++    pub ssid: String,
++    pub passphrase: String,
++    /// "2.4" 或 "5"
++    pub band: String,
++    pub channel: String,
++    pub subnet: String,
++    pub clients: u32,
++}
++
++impl Default for State {
++    fn default() -> Self {
++        Self {
++            active: false,
++            iface: "wlan_ap0".into(),
++            ssid: "Matisse-Hotspot".into(),
++            passphrase: "matisse1234".into(),
++            band: "2.4".into(),
++            channel: "6".into(),
++            subnet: "192.168.43".into(),
++            clients: 0,
++        }
++    }
++}
++
++impl State {
++    pub fn gateway(&self) -> String {
++        format!("{}.1/24", self.subnet)
++    }
++}
++
++fn unquote(raw: &str) -> String {
++    let trimmed = raw.trim();
++    if trimmed.len() >= 2
++        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
++            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
++    {
++        trimmed[1..trimmed.len() - 1].to_owned()
++    } else {
++        trimmed.to_owned()
++    }
++}
++
++fn resolve_iface(configured: &str) -> String {
++    if std::path::Path::new(&format!("/sys/class/net/{configured}")).exists() {
++        return configured.to_owned();
++    }
++    for cand in ["wlan_ap0", "ap0"] {
++        if std::path::Path::new(&format!("/sys/class/net/{cand}")).exists() {
++            return cand.to_owned();
++        }
++    }
++    configured.to_owned()
++}
++
++fn count_clients(iface: &str) -> u32 {
++    let Ok(out) = Command::new("iw")
++        .args(["dev", iface, "station", "dump"])
++        .output()
++    else {
++        return 0;
++    };
++    if !out.status.success() {
++        return 0;
++    }
++    String::from_utf8_lossy(&out.stdout)
++        .lines()
++        .filter(|line| line.starts_with("Station "))
++        .count() as u32
++}
++
++fn is_service_active() -> bool {
++    Command::new("systemctl")
++        .args(["is-active", "--quiet", SERVICE_NAME])
++        .status()
++        .is_ok_and(|s| s.success())
++}
++
++pub fn read_state() -> State {
++    let mut state = State::default();
++    if let Ok(content) = std::fs::read_to_string(CONF_PATH) {
++        for line in content.lines() {
++            let trimmed = line.trim();
++            if trimmed.is_empty() || trimmed.starts_with('#') {
++                continue;
++            }
++            let Some((key, val)) = trimmed.split_once('=') else {
++                continue;
++            };
++            let v = unquote(val);
++            match key.trim() {
++                "SSID" => {
++                    if !v.is_empty() {
++                        state.ssid = v;
++                    }
++                }
++                "PASSPHRASE" => {
++                    if !v.is_empty() {
++                        state.passphrase = v;
++                    }
++                }
++                "BAND" => {
++                    state.band = if v == "5" { "5".into() } else { "2.4".into() };
++                }
++                "CHANNEL" => {
++                    if !v.is_empty() {
++                        state.channel = v;
++                    }
++                }
++                "SUBNET" => {
++                    if !v.is_empty() {
++                        state.subnet = v;
++                    }
++                }
++                "IFACE" => {
++                    if !v.is_empty() {
++                        state.iface = v;
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
++    state.iface = resolve_iface(&state.iface);
++    state.active = is_service_active();
++    state.clients = if state.active {
++        count_clients(&state.iface)
++    } else {
++        0
++    };
++    state
++}
++
++fn run_systemctl(verb: &str) -> Result<(), String> {
++    let out = Command::new("systemctl")
++        .args([verb, SERVICE_NAME])
++        .output()
++        .map_err(|e| format!("systemctl {verb} 失败: {e}"))?;
++    if out.status.success() {
++        return Ok(());
++    }
++    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
++    let jlog = Command::new("journalctl")
++        .args(["-u", SERVICE_NAME, "-n", "5", "--no-pager", "-o", "cat"])
++        .output()
++        .ok()
++        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
++        .unwrap_or_default();
++    if !jlog.is_empty() {
++        Err(format!("{stderr}\n{jlog}").trim().to_owned())
++    } else if !stderr.is_empty() {
++        Err(stderr)
++    } else {
++        Err(format!("systemctl {verb} exited with {}", out.status))
++    }
++}
++
++pub fn set_active(on: bool) -> Result<State, String> {
++    run_systemctl(if on { "start" } else { "stop" })?;
++    Ok(read_state())
++}
++
++pub fn save_config(ssid: String, passphrase: String, band: String) -> Result<State, String> {
++    let ssid = ssid.trim().to_owned();
++    let passphrase = passphrase.trim().to_owned();
++    if ssid.is_empty() {
++        return Err("Hotspot name cannot be empty".into());
++    }
++    if ssid.contains(['\n', '\r', '"', '\\', '$', '`']) {
++        return Err("Hotspot name contains unsupported characters".into());
++    }
++    if passphrase.len() < 8 {
++        return Err("Password must be at least 8 characters".into());
++    }
++    if passphrase.contains(['\n', '\r', '"', '\\', '$', '`']) {
++        return Err("Password contains unsupported characters".into());
++    }
++
++    let current = read_state();
++    let (norm_band, channel) = if band == "5" {
++        ("5", "36")
++    } else {
++        ("2.4", "6")
++    };
++    let text = format!(
++        "# Redmi K50 Pro (matisse) 并发热点配置\n\
++         SSID=\"{ssid}\"\n\
++         PASSPHRASE=\"{passphrase}\"\n\
++         BAND=\"{norm_band}\"\n\
++         CHANNEL=\"{channel}\"\n\
++         SUBNET=\"{}\"\n\
++         IFACE=\"{}\"\n",
++        current.subnet, current.iface
++    );
++    // 直接截断覆写原文件以保留 root:network 0660 属组权限（/etc/ 对普通用户不可写临时文件 rename）
++    std::fs::write(CONF_PATH, text).map_err(|e| format!("Could not save {CONF_PATH}: {e}"))?;
++
++    if current.active {
++        run_systemctl("restart")?;
++    }
++    Ok(read_state())
++}
+diff --git a/apps/settings/src/main.rs b/apps/settings/src/main.rs
+index 48813ce..d80a2ba 100644
+--- a/apps/settings/src/main.rs
++++ b/apps/settings/src/main.rs
+@@ -14,6 +14,7 @@ mod diagnostics;
+ mod droidloom;
+ mod fingerprint;
+ mod glibc;
++mod hotspot;
+ mod instance;
+ mod language;
+ mod light_sensor;
+diff --git a/apps/settings/src/settings.rs b/apps/settings/src/settings.rs
+index 1fa9a63..a8ffd12 100644
+--- a/apps/settings/src/settings.rs
++++ b/apps/settings/src/settings.rs
+@@ -20,6 +20,7 @@ mod display_controls;
+ mod environment;
+ mod fingers;
+ mod home;
++mod hotspot;
+ mod idle_power;
+ mod input;
+ mod lights;
+@@ -800,6 +801,7 @@ pub struct Settings {
+     /// The on-screen keyboard, while a field has it.
+     keyboard: Keyboard,
+     wifi: Wifi,
++    hotspot: hotspot::HotspotPage,
+     mobile: Mobile,
+     location: Location,
+     power: Power,
+@@ -909,6 +911,7 @@ impl Settings {
+         let clock_field = cx.new(|cx| TextInput::new("", &look, 1, cx));
+         let wallhaven_field = cx.new(|cx| TextInput::new("Search Wallhaven", &look, 1, cx));
+         let input = input::Input::new(&look, cx);
++        let hotspot = hotspot::HotspotPage::new(&look, cx);
+         let country_field = cx.new(|cx| TextInput::new("Search countries", &look, 1, cx));
+         let city_field = cx.new(|cx| TextInput::new("City name", &look, 1, cx));
+         let push_server_field = cx.new(|cx| TextInput::new("https://ntfy.sh", &look, 1, cx));
+@@ -1050,6 +1053,7 @@ impl Settings {
+         let mut settings = Self {
+             look,
+             input,
++            hotspot,
+             font,
+             focus_handle: cx.focus_handle(),
+             values: Values::load(),
+@@ -1400,6 +1404,7 @@ impl Settings {
+         self.follow_color(cx);
+         self.follow_permissions(cx);
+         self.follow_locating(cx);
++        self.follow_hotspot(cx);
+         self.follow_plugins(cx);
+         self.follow_plugin_options(cx);
+         self.follow_developer(cx);
+@@ -1794,6 +1799,7 @@ impl Settings {
+                 }
+                 Content::Settings(sections) => self.page(sections, layer, cx),
+                 Content::Wifi => self.wifi_page(layer, cx),
++                Content::Hotspot => self.hotspot_page(layer, cx),
+                 Content::Mobile => self.mobile_page(layer, cx),
+                 Content::Location => self.location_page(layer, cx),
+                 Content::Bluetooth => self.bluetooth_page(layer, cx),
+diff --git a/apps/settings/src/settings/home.rs b/apps/settings/src/settings/home.rs
+index 70f5d46..b191e66 100644
+--- a/apps/settings/src/settings/home.rs
++++ b/apps/settings/src/settings/home.rs
+@@ -45,6 +45,7 @@ impl Settings {
+                 let rows = pages.into_iter().enumerate().map(|(ix, page)| {
+                     let summary = match page.content {
+                         Content::Wifi => self.wifi_summary(),
++                        Content::Hotspot => self.hotspot_summary(),
+                         Content::Mobile => self.mobile_summary(),
+                         Content::Location => self.location_summary(),
+                         Content::Bluetooth => self.bluetooth_summary(),
+diff --git a/apps/settings/src/settings/hotspot.rs b/apps/settings/src/settings/hotspot.rs
+new file mode 100644
+index 0000000..f237640
+--- /dev/null
++++ b/apps/settings/src/settings/hotspot.rs
+@@ -0,0 +1,308 @@
++//! 原生 Hotspot 设置页：直接控制 matisse-hotspot.service 与 /etc/matisse-hotspot.conf。
++
++use std::time::Duration;
++
++use denial_look::words::tr;
++use denial_look::{INSET, Look};
++use denial_look_gpui::input::TextInput;
++use denial_look_gpui::{Icon, icon, island, say, solid};
++use gpui::{Context, Div, Entity, SharedString, Task, Window, div, prelude::*, px};
++
++use super::parts::{Fill, ICON, ROW_PAD};
++use super::{Layer, Settings};
++use crate::hotspot;
++
++pub(super) struct HotspotPage {
++    pub(super) state: hotspot::State,
++    pub(super) read: bool,
++    pub(super) busy: bool,
++    pub(super) band_choice: String,
++    pub(super) fields_synced: bool,
++    pub(super) ssid: Entity<TextInput>,
++    pub(super) passphrase: Entity<TextInput>,
++    pub(super) error: Option<String>,
++    pub(super) info: Option<String>,
++    pub(super) reading: Option<Task<()>>,
++    pub(super) _action: Task<()>,
++}
++
++impl HotspotPage {
++    pub(super) fn new(look: &Look, cx: &mut Context<Settings>) -> Self {
++        Self {
++            state: hotspot::State::default(),
++            read: false,
++            busy: false,
++            band_choice: "2.4".into(),
++            fields_synced: false,
++            ssid: cx.new(|cx| TextInput::new("Matisse-Hotspot", look, 1, cx)),
++            passphrase: cx.new(|cx| TextInput::new("At least 8 characters", look, 1, cx)),
++            error: None,
++            info: None,
++            reading: None,
++            _action: Task::ready(()),
++        }
++    }
++
++    fn apply_state(&mut self, next: hotspot::State, force_fields: bool, cx: &mut Context<Settings>) {
++        if force_fields || !self.fields_synced {
++            let s = next.ssid.clone();
++            let p = next.passphrase.clone();
++            self.ssid.update(cx, |input, cx| input.set_text(s, cx));
++            self.passphrase.update(cx, |input, cx| input.set_text(p, cx));
++            self.band_choice = next.band.clone();
++            self.fields_synced = true;
++        }
++        self.state = next;
++        self.read = true;
++    }
++}
++
++impl Settings {
++    pub(super) fn hotspot_summary(&self) -> Option<SharedString> {
++        if !self.hotspot.read {
++            return None;
++        }
++        if self.hotspot.state.active {
++            Some(
++                format!(
++                    "{} · {}",
++                    tr("On"),
++                    self.hotspot.state.ssid
++                )
++                .into(),
++            )
++        } else {
++            Some(tr("Off").into())
++        }
++    }
++
++    pub(super) fn follow_hotspot(&mut self, cx: &mut Context<Self>) {
++        if !self.screen.is_page("hotspot") {
++            self.hotspot.reading = None;
++            return;
++        }
++        if self.hotspot.reading.is_some() {
++            return;
++        }
++        self.hotspot.reading = Some(cx.spawn(async move |this, cx| loop {
++            let fresh = cx
++                .background_executor()
++                .spawn(async { hotspot::read_state() })
++                .await;
++            let taken = this.update(cx, |view, cx| {
++                if !view.hotspot.busy {
++                    view.hotspot.apply_state(fresh, false, cx);
++                    cx.notify();
++                }
++            });
++            if taken.is_err() {
++                return;
++            }
++            cx.background_executor().timer(Duration::from_secs(3)).await;
++        }));
++    }
++
++    fn toggle_hotspot(&mut self, cx: &mut Context<Self>) {
++        if self.hotspot.busy {
++            return;
++        }
++        let target = !self.hotspot.state.active;
++        self.hotspot.busy = true;
++        self.hotspot.error = None;
++        self.hotspot.info = None;
++        cx.notify();
++        self.hotspot._action = cx.spawn(async move |this, cx| {
++            let res = cx
++                .background_executor()
++                .spawn(async move { hotspot::set_active(target) })
++                .await;
++            let _ = this.update(cx, |view, cx| {
++                view.hotspot.busy = false;
++                match res {
++                    Ok(state) => {
++                        view.hotspot.apply_state(state, false, cx);
++                        view.hotspot.info = Some(
++                            if target {
++                                tr("Hotspot enabled")
++                            } else {
++                                tr("Hotspot turned off")
++                            }
++                            .to_owned(),
++                        );
++                    }
++                    Err(err) => {
++                        view.hotspot.error = Some(err);
++                    }
++                }
++                cx.notify();
++            });
++        });
++    }
++
++    fn save_hotspot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        if self.hotspot.busy {
++            return;
++        }
++        window.focus(&self.focus_handle, cx);
++        let ssid = self.hotspot.ssid.read(cx).text().to_owned();
++        let passphrase = self.hotspot.passphrase.read(cx).text().to_owned();
++        let band = self.hotspot.band_choice.clone();
++        self.hotspot.busy = true;
++        self.hotspot.error = None;
++        self.hotspot.info = None;
++        cx.notify();
++        self.hotspot._action = cx.spawn(async move |this, cx| {
++            let res = cx
++                .background_executor()
++                .spawn(async move { hotspot::save_config(ssid, passphrase, band) })
++                .await;
++            let _ = this.update(cx, |view, cx| {
++                view.hotspot.busy = false;
++                match res {
++                    Ok(state) => {
++                        let was_active = state.active;
++                        view.hotspot.apply_state(state, true, cx);
++                        view.hotspot.info = Some(
++                            if was_active {
++                                tr("Hotspot settings saved and restarted")
++                            } else {
++                                tr("Hotspot settings saved")
++                            }
++                            .to_owned(),
++                        );
++                    }
++                    Err(err) => {
++                        view.hotspot.error = Some(err);
++                    }
++                }
++                cx.notify();
++            });
++        });
++    }
++
++    pub(super) fn hotspot_page(&self, layer: Layer, cx: &mut Context<Self>) -> Vec<Div> {
++        let live = layer.live() && !self.hotspot.busy;
++        let st = &self.hotspot.state;
++        let subtitle: SharedString = if self.hotspot.busy {
++            tr("Applying…").into()
++        } else if st.active {
++            format!(
++                "{} · {} GHz · {} {}",
++                st.gateway(),
++                st.band,
++                st.clients,
++                tr("connected")
++            )
++            .into()
++        } else {
++            format!("{} · {} GHz", st.iface, st.band).into()
++        };
++
++        let switch_row = self
++            .row(
++                "hotspot-toggle",
++                Some(Icon::Hotspot),
++                tr("Hotspot"),
++                Some(subtitle),
++                (true, true),
++            )
++            .child(self.toggle(st.active));
++        let switch_island = island(&self.look).child(self.live(
++            switch_row,
++            live,
++            cx,
++            |this, _, cx| this.toggle_hotspot(cx),
++        ));
++
++        let field = |label: &'static str, glyph: Icon, input: &Entity<TextInput>| {
++            div()
++                .px(px(ROW_PAD))
++                .pt(px(INSET))
++                .flex()
++                .flex_col()
++                .gap(px(8.))
++                .child(say(label))
++                .child(div().flex().child(self.field(
++                    icon(glyph, px(ICON), solid(self.look.palette.secondary)),
++                    input,
++                )))
++        };
++
++        let band_24 = self.hotspot.band_choice != "5";
++        let b24 = self.button(
++            "hotspot-band-24",
++            "2.4 GHz",
++            if band_24 { Fill::Accent } else { Fill::Control },
++            live,
++            cx,
++            |this, _, cx| {
++                this.hotspot.band_choice = "2.4".into();
++                cx.notify();
++            },
++        );
++        let b5 = self.button(
++            "hotspot-band-5",
++            "5 GHz",
++            if !band_24 { Fill::Accent } else { Fill::Control },
++            live,
++            cx,
++            |this, _, cx| {
++                this.hotspot.band_choice = "5".into();
++                cx.notify();
++            },
++        );
++        let save = self.button(
++            "hotspot-save",
++            if st.active { "Save and restart" } else { "Save" },
++            Fill::Accent,
++            live,
++            cx,
++            |this, window, cx| this.save_hotspot(window, cx),
++        );
++
++        let config_island = island(&self.look)
++            .child(field("Hotspot name", Icon::Wifi, &self.hotspot.ssid))
++            .child(field("Password", Icon::Lock, &self.hotspot.passphrase))
++            .child(
++                div()
++                    .px(px(ROW_PAD))
++                    .pt(px(INSET))
++                    .flex()
++                    .flex_col()
++                    .gap(px(8.))
++                    .child(say("Band"))
++                    .child(self.buttons([b24, b5])),
++            )
++            .child(
++                div()
++                    .px(px(ROW_PAD))
++                    .py(px(INSET))
++                    .flex()
++                    .child(save),
++            );
++
++        let mut parts = vec![switch_island, self.chip_row("Hotspot settings"), config_island];
++        if let Some(err) = self.hotspot.error.as_ref() {
++            parts.push(
++                island(&self.look).child(
++                    div()
++                        .px(px(ROW_PAD))
++                        .py(px(INSET))
++                        .text_color(solid(self.look.palette.error))
++                        .child(SharedString::from(err.clone())),
++                ),
++            );
++        } else if let Some(msg) = self.hotspot.info.as_ref() {
++            parts.push(
++                island(&self.look).child(
++                    div()
++                        .px(px(ROW_PAD))
++                        .py(px(INSET))
++                        .text_color(solid(self.look.palette.secondary))
++                        .child(SharedString::from(msg.clone())),
++                ),
++            );
++        }
++        parts
++    }
++}
+diff --git a/apps/settings/src/wifi/nm.rs b/apps/settings/src/wifi/nm.rs
+index d1c7e27..991a3f6 100644
+--- a/apps/settings/src/wifi/nm.rs
++++ b/apps/settings/src/wifi/nm.rs
+@@ -126,10 +126,18 @@ impl Nm {
+                 saved.extend(saved_network(path, &settings));
+             }
+         }
+-        // The first Wi-Fi interface; a phone has one.
++        // Prefer a managed Wi-Fi interface so unmanaged AP interfaces (e.g. wlan_ap0/ap0) are never picked.
+         let device = objects
+             .iter()
+-            .find(|(_, interfaces)| interfaces.contains_key(WIRELESS));
++            .find(|(_, interfaces)| {
++                interfaces.contains_key(WIRELESS)
++                    && get::<bool>(interfaces.get(DEVICE), "Managed").unwrap_or(false)
++            })
++            .or_else(|| {
++                objects
++                    .iter()
++                    .find(|(_, interfaces)| interfaces.contains_key(WIRELESS))
++            });
+         let mut state = State {
+             enabled: get(manager, "WirelessEnabled").unwrap_or(false),
+             blocked: !get(manager, "WirelessHardwareEnabled").unwrap_or(true),
+diff --git a/apps/settings/src/words.rs b/apps/settings/src/words.rs
+index 9a49a0a..e1518cb 100644
+--- a/apps/settings/src/words.rs
++++ b/apps/settings/src/words.rs
+@@ -1943,6 +1943,17 @@ pub static CHINESE: &[(&str, &str)] = &[
+     ("Could not save your profile", "无法保存个人资料"),
+     ("e.g. MOZ_ENABLE_WAYLAND", "例如 MOZ_ENABLE_WAYLAND"),
+     ("e.g. 1", "例如 1"),
++    // Hotspot.
++    ("Hotspot settings", "热点设置"),
++    ("Hotspot name", "热点名称"),
++    ("Band", "频段"),
++    ("Save and restart", "保存并重启"),
++    ("Applying…", "应用中…"),
++    ("Hotspot enabled", "热点已开启"),
++    ("Hotspot turned off", "热点已关闭"),
++    ("Hotspot settings saved and restarted", "热点设置已保存并重启生效"),
++    ("Hotspot settings saved", "热点设置已保存"),
++    ("connected", "台已连接"),
+ ];
+ 
+ #[cfg(test)]
+-- 
+2.43.0
+

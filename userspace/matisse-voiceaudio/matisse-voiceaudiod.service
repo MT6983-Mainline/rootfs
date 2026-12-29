@@ -1,0 +1,14 @@
+[Unit]
+Description=Matisse MT6983 VoLTE/Speech Audio Daemon (/dev/ccci_aud + Hostless_Speech)
+After=dbus.service sound.target
+Before=mtk-ccci-owner.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/matisse-voiceaudiod
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

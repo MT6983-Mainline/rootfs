@@ -1,0 +1,14 @@
+[Unit]
+Description=Matisse MT6983 screen-off power saving daemon
+After=multi-user.target droidloomd.service NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/matisse-power-daemon
+ExecStopPost=/usr/local/sbin/matisse-power-restore
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

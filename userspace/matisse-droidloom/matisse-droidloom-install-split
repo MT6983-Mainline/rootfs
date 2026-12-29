@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Droidloom Split APK 捆绑包安装器（流式解压到宿主机 /data/local/tmp 并通过 pm 多包事务安装）。"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+
+INHIBIT_FREEZE_FILE = "/run/matisse-power-inhibit-droidloom-freeze"
+DROIDLOOM_FREEZE = "/sys/fs/cgroup/system.slice/droidloomd.service/supervisor/system/cgroup.freeze"
+HOST_DATA_TMP_ROOT = "/var/lib/droidloom/users/1000/data/data/local/tmp"
+CONTAINER_TMP_ROOT = "/data/local/tmp"
+CONTAINER_PATH = "PATH=/system/bin:/system_ext/bin:/product/bin:/vendor/bin"
+
+
+def find_android_init_pid() -> int:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            if cmd == "/init second_stage":
+                return int(entry)
+        except OSError:
+            continue
+    return 0
+
+
+def set_cpu_online_all() -> None:
+    for c in range(1, 8):
+        p = f"/sys/devices/system/cpu/cpu{c}/online"
+        try:
+            with open(p, "w") as f:
+                f.write("1\n")
+        except OSError:
+            pass
+
+
+def unfreeze_droidloom() -> None:
+    if os.path.exists(DROIDLOOM_FREEZE):
+        try:
+            with open(DROIDLOOM_FREEZE, "w") as f:
+                f.write("0\n")
+        except OSError:
+            pass
+
+
+def run_container_cmd(init_pid: int, args: list) -> subprocess.CompletedProcess:
+    full = [
+        "nsenter", "-t", str(init_pid), "-r", "-m", "-p", "-u", "-i", "--",
+        "/system/bin/env", CONTAINER_PATH,
+    ] + args
+    return subprocess.run(full, capture_output=True, text=True)
+
+
+def sanitize_apk_name(name: str) -> str:
+    base = os.path.basename(name)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    if not safe.endswith(".apk"):
+        safe += ".apk"
+    return safe
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("用法: matisse-droidloom-install-split <split-apk-bundle>", file=sys.stderr)
+        return 2
+
+    bundle_path = os.path.abspath(sys.argv[1])
+    if not os.path.isfile(bundle_path):
+        print(f"错误: 文件不存在: {bundle_path}", file=sys.stderr)
+        return 2
+
+    if not zipfile.is_zipfile(bundle_path):
+        print(f"错误: 不是有效的 ZIP/APK 文件: {bundle_path}", file=sys.stderr)
+        return 2
+
+    with zipfile.ZipFile(bundle_path, "r") as zf:
+        names = zf.namelist()
+        if "AndroidManifest.xml" in names:
+            print("提示: 该文件为标准单 APK（包含 AndroidManifest.xml），请使用 droidloomctl install", file=sys.stderr)
+            return 3
+        apk_entries = [n for n in names if n.lower().endswith(".apk") and not n.endswith("/")]
+        if not apk_entries:
+            print("错误: 压缩包内未找到任何 .apk 分包", file=sys.stderr)
+            return 2
+
+    # 确保 base.apk 排在第一位
+    apk_entries.sort(key=lambda n: (0 if os.path.basename(n) == "base.apk" else 1, os.path.basename(n)))
+
+    stage_name = f"droidloom_split_{os.getpid()}"
+    host_stage = os.path.join(HOST_DATA_TMP_ROOT, stage_name)
+    container_stage = os.path.join(CONTAINER_TMP_ROOT, stage_name)
+    inhibit_created = False
+    session_id = None
+    init_pid = 0
+
+    try:
+        # 1. 创建冻结抑制锁并确保 Droidloom 解冻 + 全核在线加速解压
+        with open(INHIBIT_FREEZE_FILE, "w") as f:
+            f.write(f"{os.getpid()}\n")
+        inhibit_created = True
+        set_cpu_online_all()
+        unfreeze_droidloom()
+        time.sleep(0.3)
+
+        init_pid = find_android_init_pid()
+        if init_pid <= 0:
+            print("错误: 未找到运行中的 Droidloom Android 容器 (/init second_stage)", file=sys.stderr)
+            return 1
+
+        if not os.path.isdir(HOST_DATA_TMP_ROOT):
+            print(f"错误: 未找到宿主机 Android tmp 目录: {HOST_DATA_TMP_ROOT}", file=sys.stderr)
+            return 1
+
+        os.makedirs(host_stage, mode=0o755, exist_ok=True)
+
+        # 2. 流式解压所有内部 .apk 分包到磁盘（绝不读入内存或 /tmp tmpfs）
+        extracted = []
+        used_names = set()
+        total_size = 0
+        t0 = time.monotonic()
+        with zipfile.ZipFile(bundle_path, "r") as zf:
+            for entry in apk_entries:
+                out_name = sanitize_apk_name(entry)
+                if out_name in used_names:
+                    idx = 1
+                    stem = out_name[:-4]
+                    while f"{stem}_{idx}.apk" in used_names:
+                        idx += 1
+                    out_name = f"{stem}_{idx}.apk"
+                used_names.add(out_name)
+
+                dst_path = os.path.join(host_stage, out_name)
+                print(f"[split] 解压 {entry} -> {out_name} ...", flush=True)
+                with zf.open(entry, "r") as src, open(dst_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                os.chmod(dst_path, 0o644)
+                sz = os.path.getsize(dst_path)
+                total_size += sz
+                extracted.append((out_name, sz))
+
+        os.chmod(host_stage, 0o755)
+        print(
+            f"[split] 已解压 {len(extracted)} 个分包，总计 {total_size / 1048576:.2f} MiB，"
+            f"耗时 {time.monotonic() - t0:.1f}s",
+            flush=True,
+        )
+
+        # 3. 执行 Android 多包事务安装
+        # 提前唤醒检查，确保 PackageManager 在线
+        r_create = run_container_cmd(init_pid, ["cmd", "package", "install-create", "-r", "-S", str(total_size)])
+        if r_create.returncode != 0:
+            print(f"错误: install-create 失败: {r_create.stdout} {r_create.stderr}", file=sys.stderr)
+            return 1
+        m = re.search(r"\[(\d+)\]", r_create.stdout)
+        if not m:
+            nums = re.findall(r"\d+", r_create.stdout)
+            if not nums:
+                print(f"错误: 无法解析 session id: {r_create.stdout}", file=sys.stderr)
+                return 1
+            session_id = nums[-1]
+        else:
+            session_id = m.group(1)
+        print(f"[split] 已创建安装会话 session={session_id}", flush=True)
+
+        for out_name, sz in extracted:
+            c_path = os.path.join(container_stage, out_name)
+            print(f"[split] 写入分包 {out_name} ({sz / 1048576:.2f} MiB) ...", flush=True)
+            r_write = run_container_cmd(
+                init_pid,
+                ["cmd", "package", "install-write", "-S", str(sz), session_id, out_name, c_path],
+            )
+            if r_write.returncode != 0:
+                print(f"错误: install-write {out_name} 失败: {r_write.stdout} {r_write.stderr}", file=sys.stderr)
+                return 1
+
+        print(f"[split] 提交安装会话 session={session_id} ...", flush=True)
+        r_commit = run_container_cmd(init_pid, ["cmd", "package", "install-commit", session_id])
+        print(r_commit.stdout.strip(), flush=True)
+        if r_commit.stderr.strip():
+            print(r_commit.stderr.strip(), file=sys.stderr, flush=True)
+        if r_commit.returncode != 0 or "Success" not in r_commit.stdout:
+            print(f"错误: install-commit 失败 (rc={r_commit.returncode})", file=sys.stderr)
+            return 1
+
+        session_id = None  # 已成功提交，无需 abandon
+        print("[split] 安装成功！", flush=True)
+        return 0
+    finally:
+        if session_id and init_pid > 0:
+            try:
+                run_container_cmd(init_pid, ["cmd", "package", "install-abandon", session_id])
+            except Exception:
+                pass
+        if os.path.exists(host_stage):
+            shutil.rmtree(host_stage, ignore_errors=True)
+        if inhibit_created and os.path.exists(INHIBIT_FREEZE_FILE):
+            try:
+                os.unlink(INHIBIT_FREEZE_FILE)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

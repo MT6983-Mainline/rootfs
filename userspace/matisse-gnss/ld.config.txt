@@ -1,0 +1,21 @@
+dir.vendor = /vendor/bin
+
+[vendor]
+additional.namespaces = system,runtime
+
+namespace.default.isolated = true
+namespace.default.search.paths = /vendor/lib64:/vendor/lib64/mt6983:/apex/com.android.vndk.v31/lib64
+namespace.default.permitted.paths = /vendor:/system:/system_ext:/apex:/data
+namespace.default.links = system,runtime
+namespace.default.link.system.allow_all_shared_libs = true
+namespace.default.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
+
+namespace.system.isolated = true
+namespace.system.search.paths = /system/lib64:/system_ext/lib64
+namespace.system.permitted.paths = /system:/system_ext:/apex
+namespace.system.links = runtime
+namespace.system.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
+
+namespace.runtime.isolated = true
+namespace.runtime.search.paths = /apex/com.android.runtime/lib64/bionic:/apex/com.android.runtime/lib64
+namespace.runtime.permitted.paths = /apex/com.android.runtime:/system

@@ -1,0 +1,13 @@
+[Unit]
+Description=FPC1540 userspace trustlet helper (ta_host)
+After=dev-fpc1540.device
+
+[Service]
+Type=simple
+Environment=TA_FILE=@PREFIX@/ta/fpc1540.ta
+Environment=FPC1540TA_DIR=/var/lib/fpc1540ta
+ExecStart=@PREFIX@/bin/ta_host --serve /run/fpc1540ta.sock
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

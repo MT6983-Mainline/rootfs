@@ -1,0 +1,13 @@
+diff --git a/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c b/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
+index 0510655..12e8e29 100644
+--- a/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
++++ b/src/plugins/mtk-soc/mm-broadband-bearer-mtk-soc.c
+@@ -797,7 +797,7 @@ mipc_handshake (gint            fd,
+             g_autoptr(GError)  sub_error = NULL;
+             guint32           sub_result = G_MAXUINT32;
+ 
+-            if (inds[i] >= 0x4200 && inds[i] < 0x4300 &&
++            if ((inds[i] == 0x4008 || (inds[i] >= 0x4200 && inds[i] < 0x4300)) &&
+                 g_strcmp0 (g_getenv ("QQC_MIPC_IMS_DIAGNOSTICS"), "1") != 0)
+                 continue;
+             requested++;

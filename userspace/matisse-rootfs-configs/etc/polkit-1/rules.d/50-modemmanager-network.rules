@@ -1,0 +1,14 @@
+// 允许 network 组成员控制移动网络制式及通话/短信/USSD 通道（含后台/锁屏场景）
+polkit.addRule(function(action, subject) {
+    var allowed = [
+        "org.freedesktop.ModemManager1.Device.Control",
+        "org.freedesktop.ModemManager1.Messaging",
+        "org.freedesktop.ModemManager1.Voice",
+        "org.freedesktop.ModemManager1.USSD",
+        "org.freedesktop.ModemManager1.Contacts",
+        "org.freedesktop.ModemManager1.CellBroadcast"
+    ];
+    if (allowed.indexOf(action.id) !== -1 && subject.isInGroup("network")) {
+        return polkit.Result.YES;
+    }
+});
