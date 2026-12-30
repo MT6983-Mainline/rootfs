@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# 在系统默认 Mesa PanVK 与 /opt/mesa-alhkxsj (panthor + KRAID) 之间一键切换（不覆盖 /usr/lib）
+set -euo pipefail
+
+PROF="/etc/profile.d/90-matisse-alhkxsj-vk.sh"
+ENVD="/etc/environment.d/90-matisse-alhkxsj-vk.conf"
+ICD="/opt/mesa-alhkxsj/share/vulkan/icd.d/panfrost_alhkxsj_icd.aarch64.json"
+
+case "${1:-status}" in
+    status)
+        if [ -f "$PROF" ] || [ -f "$ENVD" ]; then
+            echo "active: alhkxsj ($ICD)"
+        else
+            echo "active: stock (system mesa)"
+        fi
+        ;;
+    alhkxsj)
+        [ -f "$ICD" ] || { echo "缺失 ICD: $ICD" >&2; exit 1; }
+        mkdir -p /etc/profile.d /etc/environment.d
+        cat > "$PROF" <<'SH'
+export VK_DRIVER_FILES=/opt/mesa-alhkxsj/share/vulkan/icd.d/panfrost_alhkxsj_icd.aarch64.json
+export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+export PAN_KMOD_RESTRICT_TO_BACKENDS=panthor
+export PAN_USE_KRAID="${PAN_USE_KRAID:-all}"
+export PANVK_MERGE_RP="${PANVK_MERGE_RP:-1}"
+export PANVK_DEFER_CLEAR="${PANVK_DEFER_CLEAR:-1}"
+export PANVK_DEFER_CLEAR_MEMBAR="${PANVK_DEFER_CLEAR_MEMBAR:-1}"
+export PANVK_SKIP_CLEAN_ROL1="${PANVK_SKIP_CLEAN_ROL1:-1}"
+export PANVK_BLIT_DOWNSCALE_2X="${PANVK_BLIT_DOWNSCALE_2X:-1}"
+export PANVK_CSF_INLINE_COPY="${PANVK_CSF_INLINE_COPY:-1}"
+export PANVK_FAST_INDIRECT_PATCH="${PANVK_FAST_INDIRECT_PATCH:-1}"
+SH
+        cat > "$ENVD" <<'CONF'
+VK_DRIVER_FILES=/opt/mesa-alhkxsj/share/vulkan/icd.d/panfrost_alhkxsj_icd.aarch64.json
+VK_ICD_FILENAMES=/opt/mesa-alhkxsj/share/vulkan/icd.d/panfrost_alhkxsj_icd.aarch64.json
+PAN_KMOD_RESTRICT_TO_BACKENDS=panthor
+PAN_USE_KRAID=all
+PANVK_MERGE_RP=1
+PANVK_DEFER_CLEAR=1
+PANVK_DEFER_CLEAR_MEMBAR=1
+PANVK_SKIP_CLEAN_ROL1=1
+PANVK_BLIT_DOWNSCALE_2X=1
+PANVK_CSF_INLINE_COPY=1
+PANVK_FAST_INDIRECT_PATCH=1
+CONF
+        chmod 0644 "$PROF" "$ENVD"
+        echo "已切换会话默认 Vulkan ICD 至 alhkxsj（重新登录会话或新开应用生效）"
+        ;;
+    stock)
+        rm -f "$PROF" "$ENVD"
+        echo "已恢复会话默认 Vulkan ICD 至 stock（系统自带 Mesa）"
+        ;;
+    *)
+        echo "用法: matisse-vk-switch {status|alhkxsj|stock}" >&2
+        exit 1
+        ;;
+esac

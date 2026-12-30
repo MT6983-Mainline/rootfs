@@ -1,0 +1,13 @@
+[Unit]
+Description=Matisse MT6983 event-driven VoLTE/IMS MIPC daemon
+After=mtk-ccci-owner.service ModemManager.service
+Wants=mtk-ccci-owner.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/matisse-imsd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

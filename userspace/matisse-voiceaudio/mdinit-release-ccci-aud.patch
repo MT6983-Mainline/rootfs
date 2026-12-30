@@ -1,0 +1,11 @@
+--- /usr/libexec/mtk-ccci/mdinit.py.pre-voiceaudio.bak	2026-12-06 12:13:53.000000000 +0800
++++ /usr/libexec/mtk-ccci/mdinit.py	2026-12-28 15:49:25.856825669 +0800
+@@ -2409,7 +2409,7 @@
+     "/dev/ccci_ioctl0", "/dev/ccci_ioctl1",
+     "/dev/ccci_ioctl2", "/dev/ccci_ioctl3", "/dev/ccci_ioctl4",
+     "/dev/ccci_imsa", "/dev/ccci_imsc", "/dev/ccci_imsv", "/dev/ccci_imsdc",
+-    "/dev/ccci_imsm", "/dev/ccci_imsem", "/dev/ccci_aud", "/dev/ccci_bip",
++    "/dev/ccci_imsm", "/dev/ccci_imsem", "/dev/ccci_bip",
+     "/dev/ccci_vts", "/dev/ccci_raw_audio", "/dev/ccci_raw_dhl",
+     "/dev/ccci_raw_mdm", "/dev/ccci_raw_netd", "/dev/ccci_raw_usb",
+     "/dev/ccci_ikeraw", "/dev/ccci_ss_xcap",

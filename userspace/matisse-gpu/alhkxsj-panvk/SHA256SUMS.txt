@@ -1,0 +1,3 @@
+00a4e6a44d84250d740c5c68e30084b330033fe8f0e6ab1f81f574a22a321b1a  panvk-vulkan-debian13-arm64.deb
+6f7ea9049cc2bcf5e2577b5868746b14ef593b26277deb1894a20aa4fca9ad81  panfrost-zink-gl-debian13-arm64.deb
+328cdbf288f69ff55612c4c7d5e85037852ae9d10eed87750e56b78aa8500108  panvk-vulkan-termux-aarch64.deb

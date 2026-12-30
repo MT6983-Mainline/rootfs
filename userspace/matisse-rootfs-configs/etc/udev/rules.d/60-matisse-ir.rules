@@ -1,0 +1,2 @@
+# 允许 plugdev 组与当前登录会话用户访问 MT6983 红外发射设备节点
+SUBSYSTEM=="lirc", KERNEL=="lirc*", GROUP="plugdev", MODE="0660", TAG+="uaccess"

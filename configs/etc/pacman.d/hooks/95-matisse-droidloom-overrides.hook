@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = droidloom-runtime
+Target = droidloom-image
+Target = droidloom-base
+Target = droidloom-gapps
+
+[Action]
+Description = Re-applying Matisse PanVK and fast dexopt overrides for Droidloom...
+When = PostTransaction
+Exec = /usr/bin/python3 /usr/local/sbin/matisse-droidloom-patch-cell.py

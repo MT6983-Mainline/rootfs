@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# matisse-hotspot: 在 MT6983 并发 AP 接口 (wlan_ap0 / ap0) 上管理 SoftAP + DHCP + nftables NAT
+set -euo pipefail
+
+CONF="/etc/matisse-hotspot.conf"
+RUNDIR="/run/matisse-hotspot"
+HOSTAPD_CONF="$RUNDIR/hostapd.conf"
+HOSTAPD_PID="$RUNDIR/hostapd.pid"
+DNSMASQ_PID="$RUNDIR/dnsmasq.pid"
+NFT_TABLE="matisse_hotspot"
+
+SSID="Matisse-Hotspot"
+PASSPHRASE="matisse1234"
+BAND="2.4"
+CHANNEL="6"
+SUBNET="192.168.43"
+IFACE="wlan_ap0"
+
+if [[ -f "$CONF" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONF"
+fi
+
+# 自动解析实际存在的并发 AP 接口，兼容重命名前后
+resolve_iface() {
+  if ip link show "$IFACE" >/dev/null 2>&1; then
+    echo "$IFACE"
+    return 0
+  fi
+  for cand in wlan_ap0 ap0; do
+    if ip link show "$cand" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+stop_pidfile() {
+  local pf="$1"
+  if [[ -f "$pf" ]]; then
+    local pid
+    pid="$(cat "$pf" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$pf"
+  fi
+}
+
+do_stop() {
+  stop_pidfile "$DNSMASQ_PID"
+  stop_pidfile "$HOSTAPD_PID"
+  nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+  local iface
+  iface="$(resolve_iface || true)"
+  if [[ -n "$iface" ]]; then
+    ip addr flush dev "$iface" 2>/dev/null || true
+    ip link set "$iface" down 2>/dev/null || true
+  fi
+  echo "matisse-hotspot: stopped"
+}
+
+do_start() {
+  mkdir -p "$RUNDIR"
+  do_stop >/dev/null 2>&1 || true
+
+  local iface
+  if ! iface="$(resolve_iface)"; then
+    echo "matisse-hotspot: no AP interface found (tried $IFACE, wlan_ap0, ap0)" >&2
+    exit 1
+  fi
+  IFACE="$iface"
+
+  local hw_mode="g"
+  local ch="$CHANNEL"
+  if [[ "$BAND" == "5" ]]; then
+    hw_mode="a"
+    if [[ "$ch" -lt 36 ]]; then
+      ch="36"
+    fi
+  fi
+
+  ip link set "$IFACE" up
+  ip addr flush dev "$IFACE" 2>/dev/null || true
+  ip addr add "${SUBNET}.1/24" dev "$IFACE"
+
+  cat > "$HOSTAPD_CONF" <<HC
+interface=${IFACE}
+driver=nl80211
+ssid=${SSID}
+hw_mode=${hw_mode}
+channel=${ch}
+ieee80211n=1
+wmm_enabled=1
+auth_algs=1
+wpa=2
+wpa_passphrase=${PASSPHRASE}
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+HC
+  chmod 0600 "$HOSTAPD_CONF"
+
+  hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF"
+  sleep 0.5
+  if [[ ! -f "$HOSTAPD_PID" ]] || ! kill -0 "$(cat "$HOSTAPD_PID")" 2>/dev/null; then
+    echo "matisse-hotspot: hostapd failed to start on $IFACE" >&2
+    do_stop >/dev/null 2>&1 || true
+    exit 1
+  fi
+
+  dnsmasq \
+    --interface="$IFACE" \
+    --bind-interfaces \
+    --except-interface=lo \
+    --no-resolv \
+    --dhcp-range="${SUBNET}.10,${SUBNET}.200,255.255.255.0,12h" \
+    --dhcp-option=6,223.5.5.5,114.114.114.114 \
+    --pid-file="$DNSMASQ_PID" \
+    --leasefile-ro \
+    --conf-file=/dev/null
+
+  sysctl -qw net.ipv4.ip_forward=1
+
+  nft -f - <<NFT
+table inet ${NFT_TABLE} {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr ${SUBNET}.0/24 oifname != "${IFACE}" masquerade
+  }
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+    iifname "${IFACE}" accept
+    oifname "${IFACE}" ct state established,related accept
+  }
+}
+NFT
+
+  echo "matisse-hotspot: started (iface=${IFACE} ssid=${SSID} band=${BAND}GHz ch=${ch} ip=${SUBNET}.1/24)"
+}
+
+do_status() {
+  local iface hp_up="no" dm_up="no" nft_up="no"
+  iface="$(resolve_iface || echo "$IFACE")"
+  [[ -f "$HOSTAPD_PID" ]] && kill -0 "$(cat "$HOSTAPD_PID" 2>/dev/null || echo 0)" 2>/dev/null && hp_up="yes"
+  [[ -f "$DNSMASQ_PID" ]] && kill -0 "$(cat "$DNSMASQ_PID" 2>/dev/null || echo 0)" 2>/dev/null && dm_up="yes"
+  nft list table inet "$NFT_TABLE" >/dev/null 2>&1 && nft_up="yes"
+
+  if [[ "$hp_up" == "yes" && "$dm_up" == "yes" && "$nft_up" == "yes" ]]; then
+    echo "state=active"
+  else
+    echo "state=inactive"
+  fi
+  echo "iface=${iface}"
+  echo "ssid=${SSID}"
+  echo "passphrase=${PASSPHRASE}"
+  echo "band=${BAND}GHz"
+  echo "channel=${CHANNEL}"
+  echo "gateway=${SUBNET}.1/24"
+  echo "hostapd=${hp_up}"
+  echo "dnsmasq=${dm_up}"
+  echo "nft_nat=${nft_up}"
+  local clients
+  clients="$(iw dev "$iface" station dump 2>/dev/null | grep -c '^Station ' || true)"
+  echo "clients=${clients}"
+}
+
+do_set() {
+  local new_ssid="${1:-}"
+  local new_psk="${2:-}"
+  local new_band="${3:-$BAND}"
+  if [[ -z "$new_ssid" || ${#new_psk} -lt 8 ]]; then
+    echo "Usage: matisse-hotspot set <ssid> <passphrase>=8chars [2.4|5]" >&2
+    exit 1
+  fi
+  local new_ch="6"
+  if [[ "$new_band" == "5" ]]; then
+    new_ch="36"
+  else
+    new_band="2.4"
+  fi
+  local iface
+  iface="$(resolve_iface || echo "wlan_ap0")"
+  cat > "$CONF" <<CFG
+# Redmi K50 Pro (matisse) 并发热点配置
+SSID="${new_ssid}"
+PASSPHRASE="${new_psk}"
+BAND="${new_band}"
+CHANNEL="${new_ch}"
+SUBNET="${SUBNET}"
+IFACE="${iface}"
+CFG
+  chmod 0660 "$CONF"
+  chown root:network "$CONF" 2>/dev/null || true
+  echo "matisse-hotspot: config updated (ssid=${new_ssid} band=${new_band}GHz ch=${new_ch} iface=${iface})"
+  if [[ -f "$HOSTAPD_PID" ]] && kill -0 "$(cat "$HOSTAPD_PID" 2>/dev/null || echo 0)" 2>/dev/null; then
+    SSID="$new_ssid"
+    PASSPHRASE="$new_psk"
+    BAND="$new_band"
+    CHANNEL="$new_ch"
+    IFACE="$iface"
+    do_start
+  fi
+}
+
+case "${1:-status}" in
+  start) do_start ;;
+  stop) do_stop ;;
+  restart) do_stop; do_start ;;
+  status) do_status ;;
+  set) shift; do_set "$@" ;;
+  *)
+    echo "Usage: matisse-hotspot {start|stop|restart|status|set <ssid> <passphrase> [2.4|5]}" >&2
+    exit 1
+    ;;
+esac

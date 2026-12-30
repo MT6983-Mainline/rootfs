@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Redmi K50 Pro (matisse / MT6983) Panthor GPU DVFS 档位管理
+set -euo pipefail
+
+DEV="/sys/class/devfreq/13000000.gpu"
+MIN_ALLOWED=214000000
+MAX_ALLOWED=880000000
+
+show_status() {
+    [ -d "$DEV" ] || { echo "未找到 GPU devfreq 节点: $DEV" >&2; exit 1; }
+    echo "governor:  $(cat "$DEV/governor")"
+    echo "cur_freq:  $(( $(cat "$DEV/cur_freq") / 1000000 )) MHz"
+    echo "min_freq:  $(( $(cat "$DEV/min_freq") / 1000000 )) MHz"
+    echo "max_freq:  $(( $(cat "$DEV/max_freq") / 1000000 )) MHz"
+    echo "polling:   $(cat "$DEV/polling_interval" 2>/dev/null || echo N/A) ms"
+    echo "available: $(cat "$DEV/available_governors")"
+    for z in /sys/class/thermal/thermal_zone*; do
+        t=$(cat "$z/type" 2>/dev/null || true)
+        case "$t" in
+            *gpu*|*mfg*) echo "temp($t): $(( $(cat "$z/temp") / 1000 )) C" ;;
+        esac
+    done
+}
+
+set_gov_and_range() {
+    local gov="$1" min_f="$2" max_f="$3"
+    echo "$MIN_ALLOWED" > "$DEV/min_freq"
+    echo "$MAX_ALLOWED" > "$DEV/max_freq"
+    echo "$gov" > "$DEV/governor"
+    echo "$max_f" > "$DEV/max_freq"
+    echo "$min_f" > "$DEV/min_freq"
+}
+
+mode="${1:-status}"
+case "$mode" in
+    status)
+        show_status
+        ;;
+    auto)
+        set_gov_and_range simple_ondemand 214000000 880000000
+        show_status
+        ;;
+    balanced)
+        set_gov_and_range simple_ondemand 316000000 691000000
+        show_status
+        ;;
+    max)
+        if grep -qw performance "$DEV/available_governors"; then
+            set_gov_and_range performance 880000000 880000000
+        else
+            set_gov_and_range userspace 880000000 880000000
+            echo 880000000 > "$DEV/userspace/set_freq"
+        fi
+        show_status
+        ;;
+    *)
+        echo "用法: matisse-gpu-profile {status|auto|balanced|max}" >&2
+        exit 1
+        ;;
+esac

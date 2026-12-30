@@ -1,0 +1,5 @@
+# Redmi K50 Pro (matisse) KTD2687 后置手电筒亮度控制权限
+# 允许 video 组（matisse / deniald）直接调节手电筒亮度与闪光灯节点
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:flash", \
+  RUN+="/bin/chgrp video /sys%p/brightness /sys%p/flash_strobe /sys%p/flash_brightness /sys%p/flash_timeout", \
+  RUN+="/bin/chmod 0664 /sys%p/brightness /sys%p/flash_strobe /sys%p/flash_brightness /sys%p/flash_timeout"

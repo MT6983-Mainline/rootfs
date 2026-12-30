@@ -1,0 +1,1 @@
+matisse ALL=(root) NOPASSWD: /usr/local/sbin/matisse-zram-set 0, /usr/local/sbin/matisse-zram-set 4096, /usr/local/sbin/matisse-zram-set 6144, /usr/local/sbin/matisse-zram-set 8192

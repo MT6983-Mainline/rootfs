@@ -1,0 +1,40 @@
+diff --git a/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c b/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
+index 710d640..2c3a586 100644
+--- a/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
++++ b/src/plugins/mtk-soc/mm-broadband-modem-mtk-soc.c
+@@ -653,6 +653,7 @@ parse_ecsq_rsrp (const gchar *response,
+         g_auto(GStrv) fields = NULL;
+         guint n;
+         gint rsrq_raw, rsrp_raw;
++        gint act = 0;
+ 
+         if (!g_str_has_prefix (line, "+ECSQ: "))
+             continue;
+@@ -660,14 +661,23 @@ parse_ecsq_rsrp (const gchar *response,
+         fields = g_strsplit (line + strlen ("+ECSQ: "), ",", -1);
+         for (n = 0; fields[n]; n++)
+             ;
+-        /* The serving-RAT line carries all 13 fields; shorter lines are for
+-         * RATs the modem is not using and have sentinel values. */
+-        if (n < 13)
++        /* MT6983 (NR16) reports LTE serving RAT in 10 fields:
++         * +ECSQ: 27,50,-337,1,1,-26,-363,4096,87,40
++         * while 5G NR / older MT6895 reports 13+ fields.
++         * In both cases fields[5] is RSRQ*4 and fields[6] is RSRP*4. */
++        if (n < 8)
+             continue;
+         if (!mm_get_int_from_str (g_strstrip (fields[5]), &rsrq_raw) ||
+             !mm_get_int_from_str (g_strstrip (fields[6]), &rsrp_raw))
+             continue;
+-        if (rsrp_raw == 32767 || rsrp_raw == -512 || rsrp_raw == 0)
++        mm_get_int_from_str (g_strstrip (fields[7]), &act);
++        /* Skip sentinel / invalid rows (1, 0, -512, 32767) and non-LTE/NR dummy rows */
++        if (rsrp_raw == 32767 || rsrp_raw == -512 || rsrp_raw == 0 || rsrp_raw == 1)
++            continue;
++        if (rsrp_raw >= 0 || rsrp_raw < -640)
++            continue;
++        /* Prefer LTE (4096) / NR (32768) or 13-field rows */
++        if (n < 10 && act != 4096 && act != 32768)
+             continue;
+ 
+         *out_rsrp = rsrp_raw / 4;

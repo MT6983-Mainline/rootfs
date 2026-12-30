@@ -1,0 +1,14 @@
+[Unit]
+Description=Matisse FPC1540/1542 Fingerprint D-Bus Service (net.reactivated.Fprint)
+After=dbus.service tahelper.service
+Wants=tahelper.service
+
+[Service]
+Type=dbus
+BusName=net.reactivated.Fprint
+ExecStart=/usr/local/sbin/matisse-fprintd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

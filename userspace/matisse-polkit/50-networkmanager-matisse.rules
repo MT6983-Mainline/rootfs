@@ -1,0 +1,16 @@
+// 允许 network 组成员免密管理 NetworkManager（含系统连接与热点分享）及启停 matisse-hotspot.service
+polkit.addRule(function (action, subject) {
+    if (!subject.isInGroup("network")) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+        return polkit.Result.YES;
+    }
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "matisse-hotspot.service") {
+        var verb = action.lookup("verb");
+        if (verb === "start" || verb === "stop" || verb === "restart") {
+            return polkit.Result.YES;
+        }
+    }
+});

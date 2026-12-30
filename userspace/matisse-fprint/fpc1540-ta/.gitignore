@@ -1,0 +1,12 @@
+# build outputs
+/ta_host
+/fpc1540ta-cli
+*.o
+
+# editor swap/backup files
+*.swp
+.*.swp
+*.swp.*
+.kate-swp
+*.kate-swp
+*~

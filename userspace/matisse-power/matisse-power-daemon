@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Matisse MT6983 轻量级息屏省电与自动深度休眠 (s2idle) 守护进程。
+
+功能：
+- 监测 DRM (card0-DSI-1) 与背光 (l11/bl_power) 状态，持续息屏满 15s 后进入省电态；
+- 省电态下：开启 Wi-Fi Power Save、关闭 GPU devfreq 空闲轮询、限制 CPU 频率上限
+  并节流 schedutil、在无音频播放时冻结 Droidloom Android 子 cgroup（保留 droidloomd）、
+  通过 PSCI CPU_OFF 下线 cpu4..7（保留 4 颗 A55 小核兼顾后台响应）；
+- 自动 s2idle：进入省电态再满 15s（即总息屏满 30s）后，通过 6 道安全抑制锁检查
+  （手动抑制文件、亮屏、充电/USB 连接、活跃 SSH、音频播放、待处理按键/指纹事件），
+  全部放行时自动写入 /sys/power/state = freeze 进入真 s2idle；
+  内置短睡秒醒熔断保护（连续 5 次 <1s 退避 120s）；
+- 通过 select() 监听电源键/指纹输入事件并配合状态兜底，亮屏瞬间先恢复 cpu4..7
+  online=1，再恢复满频、GPU 轮询与解冻 Droidloom；
+- 收到 SIGTERM/SIGINT 时必恢复全部核、参数与解冻 Droidloom。
+"""
+
+import glob
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+DRM_ENABLED = "/sys/class/drm/card0-DSI-1/enabled"
+BL_POWER = "/sys/class/backlight/l11/bl_power"
+GPU_POLL = "/sys/class/devfreq/13000000.gpu/polling_interval"
+DROIDLOOM_FREEZE_APPS = "/sys/fs/cgroup/system.slice/droidloomd.service/supervisor/apps/cgroup.freeze"
+DROIDLOOM_FREEZE_SYSTEM = "/sys/fs/cgroup/system.slice/droidloomd.service/supervisor/system/cgroup.freeze"
+DROIDLOOM_FREEZE_PATHS = (DROIDLOOM_FREEZE_APPS, DROIDLOOM_FREEZE_SYSTEM)
+INHIBIT_FREEZE_FILE = "/run/matisse-power-inhibit-droidloom-freeze"
+INHIBIT_S2IDLE_FILE = "/run/matisse-power-inhibit-s2idle"
+
+# 息屏 / 亮屏参数
+SCREEN_OFF_DELAY_S = 15.0
+SLEEP_POLL_TIMEOUT_S = 5.0
+OFFLINE_CPUS = (4, 5, 6, 7)
+CPU_CAPS_SLEEP = {0: "800000", 4: "800000", 7: "1300000"}
+CPU_CAPS_AWAKE = {0: "1800000", 4: "2850000", 7: "3050000"}
+RATE_LIMIT_SLEEP = "10000"
+RATE_LIMIT_AWAKE = "1500"
+GPU_POLL_SLEEP = "0"
+GPU_POLL_AWAKE = "50"
+KEYS_POLL_MS = "/sys/module/mtk_spmi_keys/parameters/poll_interval_ms"
+KEYS_POLL_SLEEP = "150"
+KEYS_POLL_AWAKE = "30"
+USB_AUTOSUSPEND_PATHS = (
+    "/sys/bus/platform/devices/11200000.xhci/power/control",
+    "/sys/bus/platform/devices/11201000.usb/power/control",
+)
+
+# 自动 s2idle 参数与熔断阈值
+S2IDLE_ENABLED = True
+S2IDLE_EXTRA_DELAY_S = 15.0
+S2IDLE_COOLDOWN_S = 10.0
+S2IDLE_SHORT_SLEEP_S = 1.0
+S2IDLE_SHORT_LIMIT = 5
+S2IDLE_BACKOFF_S = 120.0
+POWER_STATE_PATH = "/sys/power/state"
+
+# 需要监听唤醒事件的输入设备名称前缀
+WAKE_INPUT_KEYWORDS = ("mtk-spmi-keys", "fpc_irq", "mtk-kpd")
+
+running = True
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_text(path: str, val: str) -> bool:
+    try:
+        with open(path, "w") as f:
+            f.write(val + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def is_screen_off() -> bool:
+    return read_text(DRM_ENABLED) == "disabled" and read_text(BL_POWER) == "4"
+
+
+def is_audio_running() -> bool:
+    for p in glob.glob("/proc/asound/card*/pcm*/sub*/status"):
+        if "RUNNING" in read_text(p):
+            return True
+    return False
+
+
+def has_active_ssh() -> bool:
+    try:
+        res = subprocess.run(
+            ["ss", "-Htn", "state", "established", "( sport = :22 )"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
+    except Exception:
+        return False
+
+
+def is_usb_or_charging() -> bool:
+    if read_text("/sys/class/power_supply/mtk-master-charger/online") not in ("", "0"):
+        return True
+    for p in glob.glob("/sys/class/power_supply/tcpm-source-psy-*/online"):
+        if read_text(p) not in ("", "0"):
+            return True
+    for p in ("/sys/class/power_supply/sc8561-master/online",
+              "/sys/class/power_supply/sc8561-slave/online"):
+        if read_text(p) not in ("", "0"):
+            return True
+    if read_text("/sys/class/power_supply/bq28z610-0/status") in ("Charging", "Full"):
+        return True
+    try:
+        cur = read_text("/sys/class/power_supply/bq28z610-0/current_now")
+        if cur and int(cur) >= 100000:
+            return True
+    except ValueError:
+        pass
+    for p in glob.glob("/sys/class/udc/*/state"):
+        if read_text(p) == "configured":
+            return True
+    return False
+
+
+def s2idle_inhibit_reason(wake_fds: list) -> str:
+    if not S2IDLE_ENABLED or os.path.exists(INHIBIT_S2IDLE_FILE):
+        return "inhibit_file"
+    if not is_screen_off():
+        return "screen_on"
+    if is_usb_or_charging():
+        return "usb_or_charging"
+    if has_active_ssh():
+        return "active_ssh"
+    if is_audio_running():
+        return "audio_running"
+    if wake_fds:
+        r, _, _ = select.select(wake_fds, [], [], 0)
+        if r:
+            return "pending_input"
+    return ""
+
+
+def enter_s2idle() -> float:
+    t0_boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+    try:
+        with open(POWER_STATE_PATH, "w") as f:
+            f.write("freeze\n")
+    except OSError as exc:
+        log(f"s2idle write failed: {exc}")
+        return -1.0
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - t0_boot
+
+
+def ensure_wifi_powersave() -> None:
+    try:
+        res = subprocess.run(
+            ["iw", "dev", "wlan0", "get", "power_save"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and "off" in res.stdout.lower():
+            subprocess.run(
+                ["iw", "dev", "wlan0", "set", "power_save", "on"],
+                capture_output=True,
+                timeout=3,
+            )
+    except Exception:
+        pass
+
+
+def open_wake_fds() -> list:
+    fds = []
+    for ev_dir in sorted(glob.glob("/sys/class/input/event*")):
+        name = read_text(os.path.join(ev_dir, "device/name")).lower()
+        if any(kw in name for kw in WAKE_INPUT_KEYWORDS):
+            dev_path = os.path.join("/dev/input", os.path.basename(ev_dir))
+            try:
+                fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+                fds.append(fd)
+            except OSError:
+                pass
+    return fds
+
+
+def drain_fd(fd: int) -> None:
+    try:
+        while os.read(fd, 4096):
+            pass
+    except OSError:
+        pass
+
+
+def cpus_online_all() -> None:
+    for c in OFFLINE_CPUS:
+        p = f"/sys/devices/system/cpu/cpu{c}/online"
+        if read_text(p) != "1":
+            write_text(p, "1")
+
+
+def cpus_offline_big() -> int:
+    off_cnt = 0
+    # 从大核到中核逆序下线
+    for c in reversed(OFFLINE_CPUS):
+        p = f"/sys/devices/system/cpu/cpu{c}/online"
+        if os.path.exists(p) and read_text(p) != "0":
+            if write_text(p, "0"):
+                off_cnt += 1
+        elif read_text(p) == "0":
+            off_cnt += 1
+    return off_cnt
+
+
+def apply_awake(frozen_by_us: bool) -> bool:
+    # 第一时间先恢复所有大核上线
+    cpus_online_all()
+    for p, freq in CPU_CAPS_AWAKE.items():
+        write_text(f"/sys/devices/system/cpu/cpufreq/policy{p}/scaling_max_freq", freq)
+        write_text(f"/sys/devices/system/cpu/cpufreq/policy{p}/schedutil/rate_limit_us", RATE_LIMIT_AWAKE)
+    write_text(GPU_POLL, GPU_POLL_AWAKE)
+    if os.path.exists(KEYS_POLL_MS):
+        write_text(KEYS_POLL_MS, KEYS_POLL_AWAKE)
+    if frozen_by_us:
+        # 先解冻 system，再解冻 apps
+        write_text(DROIDLOOM_FREEZE_SYSTEM, "0")
+        write_text(DROIDLOOM_FREEZE_APPS, "0")
+    try:
+        subprocess.run(
+            ["systemctl", "kill", "-s", "USR1", "--kill-whom=main", "matisse-dmail-location.service"],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+    except Exception:
+        pass
+    return False
+
+
+def ensure_usb_autosuspend() -> None:
+    for path in USB_AUTOSUSPEND_PATHS:
+        if os.path.exists(path):
+            write_text(path, "auto")
+
+
+def apply_sleep() -> tuple:
+    if not is_usb_or_charging():
+        ensure_usb_autosuspend()
+    ensure_wifi_powersave()
+    write_text(GPU_POLL, GPU_POLL_SLEEP)
+    if os.path.exists(KEYS_POLL_MS):
+        write_text(KEYS_POLL_MS, KEYS_POLL_SLEEP)
+    for p, freq in CPU_CAPS_SLEEP.items():
+        write_text(f"/sys/devices/system/cpu/cpufreq/policy{p}/scaling_max_freq", freq)
+        write_text(f"/sys/devices/system/cpu/cpufreq/policy{p}/schedutil/rate_limit_us", RATE_LIMIT_SLEEP)
+    frozen = False
+    if (
+        not os.path.exists(INHIBIT_FREEZE_FILE)
+        and not is_audio_running()
+    ):
+        # 先冻结 apps，再冻结 system，避免半冻结导致 ANR
+        ok_apps = os.path.exists(DROIDLOOM_FREEZE_APPS) and write_text(DROIDLOOM_FREEZE_APPS, "1")
+        ok_sys = os.path.exists(DROIDLOOM_FREEZE_SYSTEM) and write_text(DROIDLOOM_FREEZE_SYSTEM, "1")
+        frozen = bool(ok_apps or ok_sys)
+    off_cnt = cpus_offline_big()
+    return frozen, off_cnt
+
+
+def handle_stop(signum, frame) -> None:
+    global running
+    running = False
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    ensure_wifi_powersave()
+    ensure_usb_autosuspend()
+    wake_fds = open_wake_fds()
+    in_sleep = False
+    frozen_by_us = False
+    screen_off_since = None
+    next_s2idle_at = 0.0
+    short_sleep_streak = 0
+    last_inhibit_reason = None
+
+    log(
+        f"started (wake_fds={len(wake_fds)}, delay={SCREEN_OFF_DELAY_S}s, "
+        f"s2idle_enabled={int(S2IDLE_ENABLED)}, s2idle_extra={S2IDLE_EXTRA_DELAY_S}s, "
+        f"offline_cpus={OFFLINE_CPUS})"
+    )
+
+    try:
+        while running:
+            off = is_screen_off()
+            now = time.monotonic()
+
+            if off:
+                if not in_sleep:
+                    if screen_off_since is None:
+                        screen_off_since = now
+                    elapsed = now - screen_off_since
+                    if elapsed >= SCREEN_OFF_DELAY_S:
+                        frozen_by_us, off_cnt = apply_sleep()
+                        in_sleep = True
+                        next_s2idle_at = time.monotonic() + S2IDLE_EXTRA_DELAY_S
+                        short_sleep_streak = 0
+                        last_inhibit_reason = None
+                        log(f"entered sleep profile (droidloom_frozen={int(frozen_by_us)}, big_cpus_off={off_cnt})")
+                    else:
+                        wait_s = min(1.0, SCREEN_OFF_DELAY_S - elapsed)
+                        if wake_fds:
+                            r, _, _ = select.select(wake_fds, [], [], wait_s)
+                            for fd in r:
+                                drain_fd(fd)
+                        else:
+                            time.sleep(wait_s)
+                        continue
+                else:
+                    wait_s = SLEEP_POLL_TIMEOUT_S
+                    if now < next_s2idle_at:
+                        wait_s = min(SLEEP_POLL_TIMEOUT_S, max(0.2, next_s2idle_at - now))
+
+                    if wake_fds:
+                        r, _, _ = select.select(wake_fds, [], [], wait_s)
+                        if r:
+                            for fd in r:
+                                drain_fd(fd)
+                            frozen_by_us = apply_awake(frozen_by_us)
+                            in_sleep = False
+                            screen_off_since = None
+                            last_inhibit_reason = None
+                            log("woke on input event -> restored awake profile")
+                            time.sleep(0.5)
+                            continue
+                    else:
+                        time.sleep(min(2.0, wait_s))
+
+                    if not running:
+                        break
+                    if not is_screen_off():
+                        frozen_by_us = apply_awake(frozen_by_us)
+                        in_sleep = False
+                        screen_off_since = None
+                        last_inhibit_reason = None
+                        log("screen enabled -> restored awake profile")
+                        continue
+
+                    now = time.monotonic()
+                    if now >= next_s2idle_at:
+                        reason = s2idle_inhibit_reason(wake_fds)
+                        if reason:
+                            if reason != last_inhibit_reason:
+                                log(f"s2idle inhibited: {reason}")
+                                last_inhibit_reason = reason
+                            next_s2idle_at = now + S2IDLE_COOLDOWN_S
+                            continue
+
+                        last_inhibit_reason = None
+                        log("entering s2idle")
+                        slept = enter_s2idle()
+
+                        # 醒来后立即无阻塞检查是否有按键/指纹事件或屏幕已被点亮
+                        woke_input = False
+                        if wake_fds:
+                            r, _, _ = select.select(wake_fds, [], [], 0)
+                            if r:
+                                for fd in r:
+                                    drain_fd(fd)
+                                woke_input = True
+
+                        if woke_input or not is_screen_off():
+                            frozen_by_us = apply_awake(frozen_by_us)
+                            in_sleep = False
+                            screen_off_since = None
+                            short_sleep_streak = 0
+                            log(f"exited s2idle (slept={slept:.2f}s) -> woke on input/screen")
+                            time.sleep(0.5)
+                        else:
+                            if is_usb_or_charging():
+                                next_s2idle_at = time.monotonic() + max(S2IDLE_COOLDOWN_S, 15.0)
+                                short_sleep_streak = 0
+                                log(f"exited s2idle (slept={slept:.2f}s) -> charger attached, inhibiting s2idle")
+                                continue
+                            if slept < 0 or slept < S2IDLE_SHORT_SLEEP_S:
+                                short_sleep_streak += 1
+                            else:
+                                short_sleep_streak = 0
+                            if short_sleep_streak >= S2IDLE_SHORT_LIMIT:
+                                next_s2idle_at = time.monotonic() + S2IDLE_BACKOFF_S
+                                log(
+                                    f"exited s2idle (slept={slept:.2f}s), short streak={short_sleep_streak} "
+                                    f"-> backing off {S2IDLE_BACKOFF_S}s"
+                                )
+                                short_sleep_streak = 0
+                            else:
+                                next_s2idle_at = time.monotonic() + S2IDLE_COOLDOWN_S
+                                log(f"exited s2idle (slept={slept:.2f}s), still screen-off")
+            else:
+                screen_off_since = None
+                last_inhibit_reason = None
+                if in_sleep:
+                    frozen_by_us = apply_awake(frozen_by_us)
+                    in_sleep = False
+                    log("screen enabled -> restored awake profile")
+                else:
+                    # 兜底检测：亮屏态下若任一 Droidloom 子 cgroup 仍为冻结，立即解冻
+                    if any(read_text(p) == "1" for p in DROIDLOOM_FREEZE_PATHS):
+                        write_text(DROIDLOOM_FREEZE_SYSTEM, "0")
+                        write_text(DROIDLOOM_FREEZE_APPS, "0")
+                        log("detected stale frozen droidloom cgroup while awake -> unfroze")
+                time.sleep(3.0)
+    finally:
+        for fd in wake_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if in_sleep or frozen_by_us:
+            apply_awake(frozen_by_us)
+        else:
+            cpus_online_all()
+            if os.path.exists(KEYS_POLL_MS):
+                write_text(KEYS_POLL_MS, KEYS_POLL_AWAKE)
+            write_text(DROIDLOOM_FREEZE_SYSTEM, "0")
+            write_text(DROIDLOOM_FREEZE_APPS, "0")
+        log("stopped and restored awake profile")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
